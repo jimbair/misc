@@ -33,7 +33,9 @@ def fetch_latest_release():
     text = re.sub(r"\s+", " ", text)
 
     match = re.search(
-        r"eeroOS:\s*(v[\d\.]+)\s*-\s*Released\s*([A-Za-z]+\s+\d+,\s+\d{4})", text
+        r"eeroOS:\s*(v\d+(?:\.\d+)+)\s*[-–—]?\s*Released\s+"
+        r"([A-Za-z]+\s+\d+,\s+\d{4})\b",
+        text,
     )
     if not match:
         sys.stderr.write("Error: Could not parse eeroOS version from page.\n")
