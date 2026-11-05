@@ -1,26 +1,35 @@
 #!/bin/bash
-# plex-update-check.sh
-# A simple script to alert me if I need to update plex on our nas
+# Report Plex Media Server updates for this Synology NAS.
 
-# Can also be extracted locally but the api validates that our service is up
-INSTALLED=$(curl -s "http://localhost:32400/identity" | grep -oP \
-  '<MediaContainer[^>]+version="\K[^"]+')
-if [[ -z "${INSTALLED}" ]]; then
-  echo "Could not read installed Plex version from local API."
+DSM_RELEASE='Synology (DSM 7.2.2+)'
+
+# Read the installed version from the running Plex server.
+if ! INSTALLED_XML=$(curl -fsS --connect-timeout 5 --max-time 15 \
+  "http://localhost:32400/identity"); then
+  echo "Could not retrieve local Plex identity." >&2
   exit 1
 fi
 
-# No auth required which is nice
-API_JSON=$(curl -s "https://plex.tv/api/downloads/5.json")
-
-LATEST=$(echo "${API_JSON}" | jq -r \
-  ".nas[\"Synology (DSM 7)\"].version // .nas.Synology.version" 2>/dev/null)
-if [[ -z "${LATEST}" ]]; then
-  echo "Could not read latest version from Plex API."
+if ! INSTALLED=$(grep -oP '<MediaContainer\b[^>]*[[:space:]]version="\K[^"]+(?=")' \
+  <<< "${INSTALLED_XML}"); then
+  echo "Could not read installed Plex version from local API." >&2
   exit 1
 fi
 
-# Alert if needed
+# Fetch Plex's public release metadata.
+if ! API_JSON=$(curl -fsS --connect-timeout 5 --max-time 15 \
+  "https://plex.tv/api/downloads/5.json"); then
+  echo "Could not retrieve Plex release information." >&2
+  exit 1
+fi
+
+if ! LATEST=$(jq -er --arg release "${DSM_RELEASE}" \
+  '.nas[$release].version | strings' <<< "${API_JSON}") ||
+  [[ -z "${LATEST}" ]]; then
+  echo "Could not read latest Plex version for ${DSM_RELEASE}." >&2
+  exit 1
+fi
+
 if [[ "${INSTALLED}" != "${LATEST}" ]]; then
   echo "Update available"
   echo "Installed: ${INSTALLED}"
@@ -28,5 +37,4 @@ if [[ "${INSTALLED}" != "${LATEST}" ]]; then
   exit 1
 fi
 
-# All done
 exit 0
