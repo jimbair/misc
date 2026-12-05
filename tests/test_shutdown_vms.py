@@ -2,6 +2,7 @@
 """Unit tests for shutdown_vms.py"""
 
 import importlib.util
+import os
 import subprocess
 import sys
 import unittest
@@ -150,8 +151,8 @@ class TestRenderLines(unittest.TestCase):
             name_width=shutdown_vms.NAME_WIDTH_MAX, notice=None,
         )
         block = "\n".join(lines)
-        # Displayed without a trailing .0 for whole-number timeouts.
-        self.assertIn(f"{shutdown_vms.TIMEOUT_SECONDS:g}", block)
+        # Displayed with its unit, without a trailing .0 for whole numbers.
+        self.assertIn(f"(timeout: {shutdown_vms.TIMEOUT_SECONDS:g}s)", block)
         self.assertNotIn("300.0", block)
 
     def test_notice_is_included(self):
@@ -165,13 +166,24 @@ class TestRenderLines(unittest.TestCase):
 class TestUpdateStates(unittest.TestCase):
     """Tests for the state machine that interprets each domain inventory.
 
-    OFF requires confirmation in the shutoff set; a tracked guest that is
-    neither running nor shut off (paused, pmsuspended, crashed) surfaces as
-    SUSPENDED instead of being treated as safely down."""
+    OFF requires confirmation (listed as shut off, or a transient guest
+    that no longer exists); a tracked guest that is neither running nor
+    confirmed off (paused, pmsuspended, crashed) surfaces as SUSPENDED
+    instead of being treated as safely down."""
 
-    def _updated(self, state, running, shutoff):
-        vm = shutdown_vms.VM(name="web01", state=state, shutdown_sent_at=0.0)
-        shutdown_vms.update_states([vm], set(running), set(shutoff), now=5.0)
+    def _updated(self, state, running, shutoff, present=None, transient=False):
+        """Apply one inventory to a VM named web01. `present` defaults to
+        running + shutoff, i.e. no other domains exist on the host."""
+        vm = shutdown_vms.VM(
+            name="web01", state=state, shutdown_sent_at=0.0, transient=transient
+        )
+        running, shutoff = frozenset(running), frozenset(shutoff)
+        inventory = shutdown_vms.Inventory(
+            running=running,
+            shutoff=shutoff,
+            present=running | shutoff if present is None else frozenset(present),
+        )
+        shutdown_vms.update_states([vm], inventory, now=5.0)
         return vm
 
     def test_shutoff_confirms_off(self):
@@ -193,6 +205,22 @@ class TestUpdateStates(unittest.TestCase):
         # is what catches restarts.
         vm = self._updated(shutdown_vms.VMState.OFF, ["web01"], [])
         self.assertIs(vm.state, shutdown_vms.VMState.OFF)
+
+    def test_transient_vm_gone_from_host_is_off(self):
+        # A transient domain is never listed as shut off: powering off
+        # makes it cease to exist.
+        vm = self._updated(
+            shutdown_vms.VMState.SHUTDOWN_SENT, [], [], transient=True
+        )
+        self.assertIs(vm.state, shutdown_vms.VMState.OFF)
+
+    def test_transient_vm_still_present_is_not_off(self):
+        # e.g. paused: it still exists, it just is not running.
+        vm = self._updated(
+            shutdown_vms.VMState.SHUTDOWN_SENT, [], [], present=["web01"],
+            transient=True,
+        )
+        self.assertIs(vm.state, shutdown_vms.VMState.SUSPENDED)
 
 
 class TestDisplayGeometry(unittest.TestCase):
@@ -227,69 +255,134 @@ class FakeClock:
         self.now += seconds
 
 
+class FakeVirsh:
+    """Stand-in for subprocess.run that answers virsh calls from scripted
+    host snapshots.
+
+    Each snapshot is the host as one inventory poll sees it: either a
+    (running_names, shutoff_names) pair, or a {name: state} dict for other
+    states ("paused", "pmsuspended", ...). A domain missing from a snapshot
+    does not exist at that point. A snapshot may instead be an exception,
+    raised by the query that starts that poll.
+
+    A `--state-running` query STARTS a poll: it selects the next snapshot
+    (the last one repeats once exhausted), and every other `virsh list`
+    query is answered from that same snapshot until the next poll starts,
+    matching the script's contract that one poll reflects one host
+    snapshot. Startup discovery and send_shutdown()'s already-off re-check
+    each start a poll too.
+
+    `virsh shutdown NAME` succeeds unless `shutdown` maps NAME to a
+    non-zero exit status or to an exception to raise. Every argv is
+    recorded in `calls`. Accepts **kwargs so the timeout/check/capture
+    options the script passes don't break the stub.
+    """
+
+    def __init__(self, snapshots, transient=(), shutdown=None):
+        self.snapshots = list(snapshots)
+        self.transient = set(transient)
+        self.shutdown = dict(shutdown or {})
+        self.polls = 0
+        self.calls = []
+        self._snapshot = {}
+
+    def _start_poll(self):
+        entry = self.snapshots[min(self.polls, len(self.snapshots) - 1)]
+        self.polls += 1
+        if isinstance(entry, BaseException):
+            raise entry
+        if isinstance(entry, dict):
+            self._snapshot = dict(entry)
+        else:
+            running, shutoff = entry
+            self._snapshot = {name: "running" for name in running}
+            self._snapshot.update({name: "shut off" for name in shutoff})
+
+    def _listed(self, flag, name, state):
+        if flag == "--all":
+            return True
+        if flag == "--transient":
+            return name in self.transient
+        return {
+            "--state-running": state == "running",
+            "--state-paused": state == "paused",
+            "--state-shutoff": state == "shut off",
+            "--state-other": state not in ("running", "paused", "shut off"),
+        }[flag]
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(list(cmd))
+        args = cmd[3:] if cmd[1:2] == ["--connect"] else cmd[1:]
+        result = MagicMock(returncode=0, stdout="", stderr="")
+        if args[0] == "list":
+            (flag,) = [arg for arg in args[1:] if arg != "--name"]
+            if flag == "--state-running":
+                self._start_poll()
+            names = [
+                name for name, state in self._snapshot.items()
+                if self._listed(flag, name, state)
+            ]
+            # Like virsh: one name per line, then a blank line.
+            result.stdout = "".join(f"{name}\n" for name in names) + "\n"
+        elif args[0] == "shutdown":
+            outcome = self.shutdown.get(args[1], 0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            result.returncode = outcome
+            if outcome:
+                result.stderr = f"error: Failed to shutdown domain '{args[1]}'\n"
+        return result
+
+
+class TestSendShutdown(unittest.TestCase):
+    """Tests for send_shutdown(), whose result decides whether a VM is
+    waited on, already off, or a reason to stop before waiting."""
+
+    def _send(self, fake, transient=False):
+        vm = shutdown_vms.VM(name="web01", transient=transient)
+        with patch.object(shutdown_vms.subprocess, "run", side_effect=fake), \
+             patch("builtins.print"):
+            return shutdown_vms.send_shutdown(vm)
+
+    def test_success_is_sent(self):
+        result = self._send(FakeVirsh([(["web01"], [])]))
+        self.assertIs(result, shutdown_vms.SignalResult.SENT)
+
+    def test_error_for_vm_already_shut_off_is_not_a_failure(self):
+        # The re-check trusts libvirt's state, not its (localized) error text.
+        fake = FakeVirsh([([], ["web01"])], shutdown={"web01": 1})
+        self.assertIs(self._send(fake), shutdown_vms.SignalResult.ALREADY_OFF)
+
+    def test_error_for_vanished_vm_depends_on_transience(self):
+        # Gone from the host: off for a transient VM; for a persistent one
+        # it cannot be confirmed shut off, so it stays a failure.
+        fake = FakeVirsh([([], [])], shutdown={"web01": 1})
+        self.assertIs(
+            self._send(fake, transient=True), shutdown_vms.SignalResult.ALREADY_OFF
+        )
+        fake = FakeVirsh([([], [])], shutdown={"web01": 1})
+        self.assertIs(self._send(fake), shutdown_vms.SignalResult.FAILED)
+
+    def test_error_for_vm_still_running_is_a_failure(self):
+        fake = FakeVirsh([(["web01"], [])], shutdown={"web01": 1})
+        self.assertIs(self._send(fake), shutdown_vms.SignalResult.FAILED)
+
+    def test_unrunnable_virsh_is_a_failure(self):
+        fake = FakeVirsh(
+            [(["web01"], [])], shutdown={"web01": PermissionError("denied")}
+        )
+        self.assertIs(self._send(fake), shutdown_vms.SignalResult.FAILED)
+
+    def test_timeout_is_a_failure(self):
+        fake = FakeVirsh(
+            [(["web01"], [])],
+            shutdown={"web01": subprocess.TimeoutExpired(["virsh"], 10)},
+        )
+        self.assertIs(self._send(fake), shutdown_vms.SignalResult.FAILED)
+
+
 class TestMain(unittest.TestCase):
     """Integration-style tests for main(), mocking subprocess and time."""
-
-    def _make_fake_run(self, states_by_poll):
-        """Fake subprocess.run driven by per-poll domain inventories.
-
-        states_by_poll is a list of (running, shutoff) name pairs, one per
-        inventory poll; the last pair repeats once exhausted (trailing
-        steady-state entries are therefore optional). A `--state-running`
-        query STARTS a poll: it selects the entry and advances the counter,
-        and the `--state-shutoff` query issued right after it serves the
-        SAME entry -- matching poll_domain_states(), which expects both
-        listings to reflect one host snapshot. Other argv shapes (e.g.
-        `virsh shutdown NAME`) succeed silently. Accepts **kwargs so the
-        timeout/check/capture options the script passes don't break the
-        stub."""
-
-        def fake_run(cmd, **kwargs):
-            result = MagicMock()
-            result.returncode = 0
-            if cmd[:2] == ["virsh", "list"]:
-                if cmd[2] == "--state-running":
-                    self._current_entry = states_by_poll[
-                        min(self._poll_count, len(states_by_poll) - 1)
-                    ]
-                    self._poll_count += 1
-                running, shutoff = getattr(
-                    self, "_current_entry", states_by_poll[0]
-                )
-                names = {"--state-running": running, "--state-shutoff": shutoff}.get(
-                    cmd[2], []
-                )
-                result.stdout = "\n".join(names) + "\n" if names else ""
-            return result
-
-        return fake_run
-
-    def _make_flaky_run(self, responses):
-        """Like _make_fake_run, but entries may be Exception instances,
-        raised once on the next `--state-running` query to simulate
-        transient libvirt blips between healthy polls."""
-        state = {"index": 0}
-
-        def flaky_run(cmd, **kwargs):
-            result = MagicMock()
-            result.returncode = 0
-            if cmd[:2] == ["virsh", "list"]:
-                i = min(state["index"], len(responses) - 1)
-                entry = responses[i]
-                if cmd[2] == "--state-running":
-                    if isinstance(entry, Exception):
-                        state["index"] = i + 1
-                        raise entry
-                    running, _ = entry
-                    result.stdout = "\n".join(running) + "\n" if running else ""
-                    state["index"] = min(i + 1, len(responses) - 1)
-                else:
-                    if not isinstance(entry, Exception):
-                        _, shutoff = entry
-                        result.stdout = "\n".join(shutoff) + "\n" if shutoff else ""
-            return result
-
-        return flaky_run
 
     @contextmanager
     def _runtime(self, tty=True, columns=200, lines=100):
@@ -304,8 +397,23 @@ class TestMain(unittest.TestCase):
              patch.object(shutdown_vms.shutil, "get_terminal_size", lambda: term):
             yield clock
 
+    def _run_main(self, fake, **runtime):
+        """Run main() against `fake` in a pinned runtime. Returns the exit
+        code and everything it print()ed, stdout and stderr alike; the
+        cursor-addressed status block is swallowed."""
+        printed = []
+
+        def capture(*args, **kwargs):
+            printed.append(" ".join(str(arg) for arg in args))
+
+        with self._runtime(**runtime), \
+             patch.object(shutdown_vms.subprocess, "run", side_effect=fake), \
+             patch.object(shutdown_vms.sys.stdout, "write"), \
+             patch("builtins.print", side_effect=capture):
+            result = shutdown_vms.main()
+        return result, "\n".join(printed)
+
     def setUp(self):
-        self._poll_count = 0
         self._orig_timeout = shutdown_vms.TIMEOUT_SECONDS
         self._orig_interval = shutdown_vms.CHECK_INTERVAL_SECONDS
         self._orig_refresh = shutdown_vms.DISPLAY_REFRESH_SECONDS
@@ -326,7 +434,8 @@ class TestMain(unittest.TestCase):
         # while virsh is queried only for discovery, the one scheduled
         # poll at t=1.0, and the mandatory final confirmation.
         shutdown_vms.CHECK_INTERVAL_SECONDS = 1.0
-        mock_run.side_effect = self._make_fake_run([(["build-runner"], [])])
+        fake = FakeVirsh([(["build-runner"], [])])
+        mock_run.side_effect = fake
         writes = []
         with self._runtime(), patch.object(
             shutdown_vms.sys.stdout, "write", side_effect=lambda s: writes.append(s)
@@ -334,58 +443,42 @@ class TestMain(unittest.TestCase):
             shutdown_vms.main()
         repaints = sum(1 for w in writes if "elapsed" in w)
         self.assertEqual(repaints, 7)
-        self.assertEqual(self._poll_count, 3)
-        self.assertGreater(repaints, self._poll_count)
+        self.assertEqual(fake.polls, 3)
+        self.assertGreater(repaints, fake.polls)
 
-    @patch.object(shutdown_vms.subprocess, "run")
-    def test_no_vms_running_exits_zero(self, mock_run):
-        mock_run.return_value.stdout = ""
-        mock_run.return_value.returncode = 0
-        result = shutdown_vms.main()
+    def test_no_vms_running_exits_zero(self):
+        result, output = self._run_main(FakeVirsh([([], ["web01"])]))
         self.assertEqual(result, 0)
+        self.assertIn("No running VMs found.", output)
 
-    @patch.object(shutdown_vms.subprocess, "run")
-    def test_all_vms_shut_down_exits_zero(self, mock_run):
-        mock_run.side_effect = self._make_fake_run(
-            [(["web01", "db01"], []), ([], ["web01", "db01"])]
-        )
-        with self._runtime():
-            result = shutdown_vms.main()
+    def test_all_vms_shut_down_exits_zero(self):
+        fake = FakeVirsh([(["web01", "db01"], []), ([], ["web01", "db01"])])
+        result, _ = self._run_main(fake)
         self.assertEqual(result, 0)
         # discovery + one confirming poll + final verification
-        self.assertEqual(self._poll_count, 3)
+        self.assertEqual(fake.polls, 3)
 
-    @patch.object(shutdown_vms.subprocess, "run")
-    def test_timeout_leaves_vm_running_exits_one(self, mock_run):
+    def test_timeout_leaves_vm_running_exits_one(self):
         # build-runner never disappears from `virsh list`, forcing a timeout.
-        mock_run.side_effect = self._make_fake_run([(["build-runner"], [])])
-        with self._runtime():
-            result = shutdown_vms.main()
+        result, _ = self._run_main(FakeVirsh([(["build-runner"], [])]))
         self.assertEqual(result, 1)
 
-    @patch.object(shutdown_vms.subprocess, "run")
-    def test_partial_shutdown_only_stragglers_reported(self, mock_run):
+    def test_partial_shutdown_only_stragglers_reported(self):
         # web01 shuts down after tick 1; build-runner never does.
-        mock_run.side_effect = self._make_fake_run(
-            [(["web01", "build-runner"], []),
-             (["build-runner"], ["web01"]),
-             (["build-runner"], [])]
-        )
-        captured = []
-        with self._runtime(), patch(
-            "builtins.print",
-            side_effect=lambda *a, **k: captured.append(" ".join(str(x) for x in a)),
-        ):
-            result = shutdown_vms.main()
+        result, output = self._run_main(FakeVirsh([
+            (["web01", "build-runner"], []),
+            (["build-runner"], ["web01"]),
+        ]))
         self.assertEqual(result, 1)
-        warning_section = "\n".join(captured)
-        self.assertIn("build-runner", warning_section)
+        report = output.split("Time-out reached", 1)[1]
+        self.assertIn("build-runner", report)
+        self.assertNotIn("web01", report)
 
     @patch.object(shutdown_vms.subprocess, "run")
     def test_transient_poll_failures_are_tolerated(self, mock_run):
         # Two consecutive `virsh list` blips warn but do not abort; the
         # third poll recovers, web01 is confirmed off, and the run succeeds.
-        mock_run.side_effect = self._make_flaky_run([
+        mock_run.side_effect = FakeVirsh([
             (["web01"], []),
             subprocess.CalledProcessError(1, ["virsh"]),
             subprocess.CalledProcessError(1, ["virsh"]),
@@ -402,39 +495,50 @@ class TestMain(unittest.TestCase):
         self.assertIn("2/3", output)
         self.assertNotIn("giving up", output)
 
-    @patch.object(shutdown_vms.subprocess, "run")
-    def test_persistent_poll_failures_give_up(self, mock_run):
+    def test_poll_failure_does_not_mix_snapshots(self):
+        # Regression test for the old flaky-poll stub, which answered the
+        # shutoff half of a poll from the NEXT snapshot: here that made
+        # web01 look both running and shut off, and confirmed it off one
+        # poll early.
+        fake = FakeVirsh([
+            (["web01"], []),
+            subprocess.CalledProcessError(1, ["virsh"]),
+            (["web01"], []),
+            ([], ["web01"]),
+        ])
+        seen = []
+        real_update = shutdown_vms.update_states
+
+        def spy(vms, inventory, now):
+            seen.append(inventory)
+            real_update(vms, inventory, now)
+
+        with patch.object(shutdown_vms, "update_states", spy):
+            result, _ = self._run_main(fake)
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [(set(i.running), set(i.shutoff)) for i in seen],
+            [({"web01"}, set()), (set(), {"web01"})],
+        )
+
+    def test_persistent_poll_failures_give_up(self):
         # Three consecutive failures after a healthy start abort the run.
-        mock_run.side_effect = self._make_flaky_run([
+        result, output = self._run_main(FakeVirsh([
             (["web01"], []),
             subprocess.CalledProcessError(1, ["virsh"]),
             subprocess.CalledProcessError(1, ["virsh"]),
             subprocess.CalledProcessError(1, ["virsh"]),
-        ])
-        captured = []
-        with self._runtime(), patch(
-            "builtins.print",
-            side_effect=lambda *a, **k: captured.append(" ".join(str(x) for x in a)),
-        ):
-            result = shutdown_vms.main()
+        ]))
         self.assertEqual(result, 1)
-        self.assertIn("giving up", "\n".join(captured))
+        self.assertIn("giving up", output)
 
-    @patch.object(shutdown_vms.subprocess, "run")
-    def test_restarted_vm_fails_final_verification(self, mock_run):
+    def test_restarted_vm_fails_final_verification(self):
         # web01 powers off, then comes back before the final verification:
         # success must not be declared for a pre-patch gate.
-        mock_run.side_effect = self._make_fake_run(
+        result, output = self._run_main(FakeVirsh(
             [(["web01"], []), ([], ["web01"]), (["web01"], [])]
-        )
-        captured = []
-        with self._runtime(), patch(
-            "builtins.print",
-            side_effect=lambda *a, **k: captured.append(" ".join(str(x) for x in a)),
-        ):
-            result = shutdown_vms.main()
+        ))
         self.assertEqual(result, 1)
-        output = "\n".join(captured)
         # Must be the restart gate, not the timeout branch, that produced
         # the exit code -- both return 1.
         self.assertNotIn("Time-out reached", output)
@@ -446,9 +550,7 @@ class TestMain(unittest.TestCase):
         # At 40 columns the status table cannot fit; the script must fall
         # back to append-style output (printed only on state change, never
         # cursor-addressed) instead of corrupting the screen.
-        mock_run.side_effect = self._make_fake_run(
-            [(["web01"], []), ([], ["web01"])]
-        )
+        mock_run.side_effect = FakeVirsh([(["web01"], []), ([], ["web01"])])
         writes = []
         with self._runtime(columns=40), patch.object(
             shutdown_vms.sys.stdout, "write", side_effect=lambda s: writes.append(s)
@@ -462,25 +564,122 @@ class TestMain(unittest.TestCase):
         # No cursor addressing ever reaches a narrow terminal.
         self.assertNotRegex(output, r"\x1b\[\d+A")
 
-    @patch.object(shutdown_vms.subprocess, "run")
-    def test_paused_vm_at_verification_fails(self, mock_run):
+    def test_paused_vm_at_verification_fails(self):
         # web01 powers off, then ends up alive-but-not-running (e.g.
         # `virsh start --paused` or on_crash=pause): a running-only final
         # check would wave it through; the gate must refuse.
-        mock_run.side_effect = self._make_fake_run(
-            [(["web01"], []), ([], ["web01"]), ([], [])]
-        )
-        captured = []
-        with self._runtime(), patch(
-            "builtins.print",
-            side_effect=lambda *a, **k: captured.append(" ".join(str(x) for x in a)),
-        ):
-            result = shutdown_vms.main()
+        result, output = self._run_main(FakeVirsh(
+            [(["web01"], []), ([], ["web01"]), {"web01": "paused"}]
+        ))
         self.assertEqual(result, 1)
-        output = "\n".join(captured)
         self.assertNotIn("Time-out reached", output)
         self.assertIn("confirmed shut off", output)
         self.assertIn("web01", output)
+
+    def test_every_virsh_call_names_the_system_hypervisor(self):
+        # Plain `virsh` run without root talks to qemu:///session, where the
+        # host's VMs are invisible and the run would end "No running VMs
+        # found." with exit 0.
+        fake = FakeVirsh([(["web01"], []), ([], ["web01"])])
+        with patch.dict(os.environ):
+            os.environ.pop("LIBVIRT_DEFAULT_URI", None)
+            result, output = self._run_main(fake)
+        self.assertEqual(result, 0)
+        self.assertIn("qemu:///system", output)
+        for cmd in fake.calls:
+            self.assertEqual(cmd[:3], ["virsh", "--connect", "qemu:///system"])
+
+    def test_libvirt_default_uri_overrides_the_connection(self):
+        fake = FakeVirsh([([], [])])
+        uri = "qemu+ssh://kvm1/system"
+        with patch.dict(os.environ, {"LIBVIRT_DEFAULT_URI": uri}):
+            result, _ = self._run_main(fake)
+        self.assertEqual(result, 0)
+        for cmd in fake.calls:
+            self.assertEqual(cmd[:3], ["virsh", "--connect", uri])
+
+    def test_paused_vm_at_startup_stops_before_any_shutdown(self):
+        fake = FakeVirsh([{"web01": "running", "db01": "paused"}])
+        result, output = self._run_main(fake)
+        self.assertEqual(result, 1)
+        self.assertIn("db01", output)
+        self.assertIn("No shutdown signals were sent", output)
+        self.assertEqual([c for c in fake.calls if c[3] == "shutdown"], [])
+
+    def test_suspended_vm_alone_is_not_reported_as_no_vms(self):
+        # pmsuspended is in libvirt's "other" state bucket, not "paused".
+        # With nothing running, the old check said "No running VMs found."
+        result, output = self._run_main(FakeVirsh([{"db01": "pmsuspended"}]))
+        self.assertEqual(result, 1)
+        self.assertNotIn("No running VMs found", output)
+        self.assertIn("db01", output)
+
+    def test_transient_vm_that_vanishes_counts_as_off(self):
+        # A transient domain ceases to exist when it powers off and is
+        # never listed as shut off; it must not wait out the timeout.
+        fake = FakeVirsh([(["web01"], []), ([], [])], transient={"web01"})
+        result, output = self._run_main(fake)
+        self.assertEqual(result, 0)
+        self.assertIn("SUCCESS", output)
+        self.assertEqual(fake.polls, 3)  # discovery, one poll, final check
+
+    def test_persistent_vm_that_vanishes_still_fails(self):
+        # Deliberate: a persistent VM undefined mid-run cannot be confirmed
+        # shut off, so the run must not report success.
+        result, output = self._run_main(FakeVirsh([(["web01"], []), ([], [])]))
+        self.assertEqual(result, 1)
+        self.assertNotIn("SUCCESS", output)
+
+    def test_paused_transient_vm_is_not_counted_as_off(self):
+        # Still present (just not running), so not gone, so not off.
+        fake = FakeVirsh(
+            [(["web01"], []), {"web01": "paused"}], transient={"web01"}
+        )
+        result, output = self._run_main(fake)
+        self.assertEqual(result, 1)
+        self.assertIn("virsh resume", output)
+
+    def test_vm_started_during_wait_fails_final_check(self):
+        result, output = self._run_main(FakeVirsh([
+            (["web01"], ["db01"]),
+            {"web01": "shut off", "db01": "running"},  # e.g. db01 autostarted
+        ]))
+        self.assertEqual(result, 1)
+        self.assertNotIn("SUCCESS", output)
+        self.assertIn("not running when this script started", output)
+        self.assertIn("db01", output)
+
+    def test_failed_shutdown_stops_before_waiting(self):
+        fake = FakeVirsh([(["web01", "db01"], [])], shutdown={"db01": 1})
+        result, output = self._run_main(fake)
+        self.assertEqual(result, 1)
+        self.assertIn("could not be shut down gracefully", output)
+        # web01 still got its signal, and the only polls were discovery and
+        # db01's already-off re-check: no waiting.
+        signalled = [c[4] for c in fake.calls if c[3] == "shutdown"]
+        self.assertEqual(signalled, ["web01", "db01"])
+        self.assertEqual(fake.polls, 2)
+
+    def test_virsh_missing_at_startup_exits_one(self):
+        result, output = self._run_main(FakeVirsh([FileNotFoundError("virsh")]))
+        self.assertEqual(result, 1)
+        self.assertIn("'virsh' was not found", output)
+
+    def test_ctrl_c_exits_130_and_reports_signals_sent(self):
+        result, output = self._run_main(
+            FakeVirsh([(["web01"], []), KeyboardInterrupt()])
+        )
+        self.assertEqual(result, 130)
+        self.assertIn("already sent to 1 VM(s)", output)
+
+    def test_failed_final_verification_refuses_success(self):
+        result, output = self._run_main(FakeVirsh([
+            (["web01"], []),
+            ([], ["web01"]),
+            subprocess.CalledProcessError(1, ["virsh"]),
+        ]))
+        self.assertEqual(result, 1)
+        self.assertIn("Refusing to report success", output)
 
 
 if __name__ == "__main__":

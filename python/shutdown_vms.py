@@ -5,13 +5,25 @@ Helps with patching the hypervisor when the automatic reboot handling acts
 a bit funny. Sends ACPI shutdown to all running VMs, then displays a live
 per-VM status table (state + elapsed time) until everything is off or the
 timeout is reached. Only VMs that were running when the script started are
-tracked; unrelated VMs started on the host during the wait do not keep it
-waiting.
+waited on; VMs started on the host during the wait do not keep it waiting,
+though the final check below still refuses success while they are up.
+
+Every virsh call names its connection: $LIBVIRT_DEFAULT_URI when set, else
+qemu:///system. Plain `virsh` run without root connects to the per-user
+qemu:///session instead, which would make a host full of running VMs look
+empty.
+
+If any VM is paused, suspended or otherwise alive but not running at
+startup, the script lists it and exits 1 before sending any shutdown
+signal: such a guest cannot act on one, and patching the hypervisor would
+kill it uncleanly.
 
 Before reporting success, the script re-checks the host's full domain
 inventory: if any tracked VM is running again, or cannot be confirmed shut
-off (e.g. it is paused or suspended), it reports the VM and exits 1 so the
-hypervisor is not patched over a live guest.
+off (e.g. it is paused or suspended), or a VM that was not running at
+startup is up now, it reports the VM and exits 1 so the hypervisor is not
+patched over a live guest. A transient VM counts as shut off once it no
+longer exists, since that is what a clean shutdown does to it.
 
 Transient `virsh list` failures are tolerated (up to
 MAX_CONSECUTIVE_POLL_FAILURES in a row) so one libvirt hiccup does not
@@ -20,10 +32,13 @@ abort an otherwise healthy shutdown.
 On terminals too narrow or short for the in-place status block, the
 display degrades to append-style output (one block per state change)
 instead of corrupting the screen.
+
+Requires Python 3.7+.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -48,6 +63,11 @@ VIRSH_TIMEOUT_SECONDS = 10.0
 # before giving up. One blip (e.g. "Failed to connect to the hypervisor")
 # should not kill a five-minute operation; a persistent outage should.
 MAX_CONSECUTIVE_POLL_FAILURES = 3
+
+# libvirt connection used when $LIBVIRT_DEFAULT_URI is not set. Named
+# explicitly because plain `virsh` run without root talks to the per-user
+# qemu:///session, where the host's VMs are invisible.
+DEFAULT_LIBVIRT_URI = "qemu:///system"
 
 # Status-table geometry. The name column shrinks to fit the terminal; if
 # even the minimum does not fit (or the block would exceed the terminal
@@ -83,6 +103,11 @@ def colorize(text: str, color: str) -> str:
     return f"{color}{text}{COLOR_RESET}"
 
 
+def eprint(*args: object) -> None:
+    """print() to stderr, where every ERROR/WARNING line goes."""
+    print(*args, file=sys.stderr)
+
+
 class VMState(Enum):
     """Tracked lifecycle states for a VM during shutdown."""
 
@@ -101,6 +126,20 @@ class SignalResult(Enum):
     FAILED = "failed"
 
 
+@dataclass(frozen=True)
+class Inventory:
+    """One look at the host's domains (see poll_domain_states())."""
+
+    running: frozenset[str]
+    shutoff: frozenset[str]
+    present: frozenset[str]  # every domain on the host, in any state
+
+    def alive(self) -> set[str]:
+        """Domains that exist and are not shut off: running, paused,
+        suspended, crashed..."""
+        return set(self.running) | (self.present - self.shutoff)
+
+
 @dataclass
 class VM:
     """Tracks shutdown progress for a single virtual machine."""
@@ -109,6 +148,15 @@ class VM:
     state: VMState = VMState.RUNNING
     shutdown_sent_at: float | None = None
     stopped_at: float | None = None
+    # A transient domain is never listed as shut off: powering off makes it
+    # cease to exist, so for it, vanishing is the confirmation.
+    transient: bool = False
+
+    def confirmed_off(self, inventory: Inventory) -> bool:
+        """True when `inventory` shows this VM powered off."""
+        if self.name in inventory.shutoff:
+            return True
+        return self.transient and self.name not in inventory.present
 
     def elapsed(self, now: float) -> float:
         """Seconds since the shutdown signal was sent, or 0 if not yet sent."""
@@ -140,15 +188,26 @@ class VM:
         )
 
 
-def _virsh_list_names(state_flag: str) -> list[str]:
-    """Run `virsh list <state_flag> --name` and return the non-empty lines.
+def libvirt_uri() -> str:
+    """The libvirt connection to manage: $LIBVIRT_DEFAULT_URI when set (the
+    same override virsh itself honors), else DEFAULT_LIBVIRT_URI."""
+    return os.environ.get("LIBVIRT_DEFAULT_URI") or DEFAULT_LIBVIRT_URI
+
+
+def virsh_cmd(*args: str) -> list[str]:
+    """argv for a virsh call against libvirt_uri()."""
+    return ["virsh", "--connect", libvirt_uri(), *args]
+
+
+def _virsh_list_names(flag: str) -> list[str]:
+    """Run `virsh list <flag> --name` and return the non-empty lines.
 
     Raises whatever subprocess.run raises (FileNotFoundError,
     subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError);
     callers decide how to report failures.
     """
     result = subprocess.run(
-        ["virsh", "list", state_flag, "--name"],
+        virsh_cmd("list", flag, "--name"),
         capture_output=True,
         text=True,
         check=True,
@@ -162,43 +221,64 @@ def get_running_vms() -> list[str]:
     return _virsh_list_names("--state-running")
 
 
-def poll_domain_states() -> tuple[set[str], set[str]]:
-    """Return (running, shutoff) name sets for all domains on the host.
+def get_stuck_vms() -> list[str]:
+    """Return VMs that are alive but not running: paused, pmsuspended,
+    crashed, mid-transition. `virsh shutdown` cannot act on them.
+
+    Queried as two lists rather than one combined filter so the result
+    does not depend on how virsh combines state flags.
+    """
+    names = _virsh_list_names("--state-paused") + _virsh_list_names("--state-other")
+    return list(dict.fromkeys(names))  # drop duplicates, keep virsh's order
+
+
+def get_transient_vms() -> set[str]:
+    """Return the names of transient (started but never defined) domains."""
+    return set(_virsh_list_names("--transient"))
+
+
+def poll_domain_states() -> Inventory:
+    """Return the host's current domain inventory.
 
     Polling the full domain inventory (rather than treating "absent from
     the running list" as off) is what lets the script distinguish a guest
-    that powered off from one that is merely paused or suspended.
+    that powered off from one that is merely paused or suspended. The
+    running list is read first, so a guest that powers off between the
+    calls shows as off in the later lists, and one that starts between
+    them shows as neither running nor off, which fails safe.
     """
-    running = set(_virsh_list_names("--state-running"))
-    shutoff = set(_virsh_list_names("--state-shutoff"))
-    return running, shutoff
+    running = frozenset(_virsh_list_names("--state-running"))
+    shutoff = frozenset(_virsh_list_names("--state-shutoff"))
+    present = frozenset(_virsh_list_names("--all"))
+    return Inventory(running=running, shutoff=shutoff, present=present)
 
 
 def describe_virsh_failure(exc: BaseException) -> tuple[str, bool]:
-    """Map a virsh failure to (message, is_fatal).
+    """Map a virsh failure to (detail, is_fatal). The detail carries no
+    ERROR/WARNING prefix; callers add the one that fits their context.
 
     Fatal means retrying cannot help (the binary is gone/unrunnable in a
     new way); everything else is worth tolerating briefly.
     """
     if isinstance(exc, FileNotFoundError):
-        return ("ERROR: 'virsh' was not found on this system.", True)
+        return ("'virsh' was not found on this system.", True)
     if isinstance(exc, PermissionError):
-        return (f"ERROR: 'virsh' is not executable: {exc}", True)
+        return (f"'virsh' is not executable: {exc}", True)
     if isinstance(exc, subprocess.TimeoutExpired):
         return (
-            f"WARNING: 'virsh list' timed out after {VIRSH_TIMEOUT_SECONDS:g}s "
+            f"'virsh list' timed out after {VIRSH_TIMEOUT_SECONDS:g}s "
             "(is the libvirt daemon hung?)",
             False,
         )
     if isinstance(exc, subprocess.CalledProcessError):
         detail = (exc.stderr or "").strip() or str(exc)
-        return (f"WARNING: Failed to query running VMs: {detail}", False)
+        return (f"Failed to query VM states: {detail}", False)
     if isinstance(exc, OSError):
-        return (f"WARNING: Failed to run 'virsh': {exc}", False)
-    return (f"WARNING: 'virsh list' failed: {exc}", False)
+        return (f"Failed to run 'virsh': {exc}", False)
+    return (f"'virsh list' failed: {exc}", False)
 
 
-def send_shutdown(vm_name: str) -> SignalResult:
+def send_shutdown(vm: VM) -> SignalResult:
     """Send the ACPI shutdown signal to a single VM and report the outcome.
 
     Diagnostics are printed directly; the return value tells the caller how
@@ -206,22 +286,18 @@ def send_shutdown(vm_name: str) -> SignalResult:
     """
     try:
         result = subprocess.run(
-            ["virsh", "shutdown", vm_name],
+            virsh_cmd("shutdown", vm.name),
             capture_output=True,
             text=True,
             timeout=VIRSH_TIMEOUT_SECONDS,
         )
     except OSError as exc:  # missing or unrunnable virsh binary
-        print(
-            f"WARNING: Could not run 'virsh' ({exc}); cannot shut down {vm_name}.",
-            file=sys.stderr,
-        )
+        eprint(f"WARNING: Could not run 'virsh' ({exc}); cannot shut down {vm.name}.")
         return SignalResult.FAILED
     except subprocess.TimeoutExpired:
-        print(
-            f"WARNING: 'virsh shutdown {vm_name}' timed out after "
-            f"{VIRSH_TIMEOUT_SECONDS:g}s.",
-            file=sys.stderr,
+        eprint(
+            f"WARNING: 'virsh shutdown {vm.name}' timed out after "
+            f"{VIRSH_TIMEOUT_SECONDS:g}s."
         )
         return SignalResult.FAILED
 
@@ -234,16 +310,15 @@ def send_shutdown(vm_name: str) -> SignalResult:
     # Match on actual state rather than libvirt's (possibly localized)
     # error text: re-query and trust the answer, not the phrasing.
     try:
-        if vm_name in _virsh_list_names("--state-shutoff"):
-            print(f"NOTE: {vm_name} is already off; no shutdown signal needed.")
+        if vm.confirmed_off(poll_domain_states()):
+            print(f"NOTE: {vm.name} is already off; no shutdown signal needed.")
             return SignalResult.ALREADY_OFF
     except (OSError, subprocess.SubprocessError):
         pass  # fall through and report the original failure
 
-    print(
-        f"WARNING: 'virsh shutdown {vm_name}' failed: "
-        f"{stderr or f'exit status {result.returncode}'}",
-        file=sys.stderr,
+    eprint(
+        f"WARNING: 'virsh shutdown {vm.name}' failed: "
+        f"{stderr or f'exit status {result.returncode}'}"
     )
     return SignalResult.FAILED
 
@@ -258,7 +333,7 @@ def render_lines(
     """Build the status block as a list of logical lines."""
     total_width = name_width + FIXED_LINE_OVERHEAD
     lines = [
-        f"Waiting for VMs to power off (timeout: {TIMEOUT_SECONDS:g})...",
+        f"Waiting for VMs to power off (timeout: {TIMEOUT_SECONDS:g}s)...",
         f"Total elapsed: {elapsed_total:{ELAPSED_WIDTH}.1f}s",
         "",
     ]
@@ -324,22 +399,21 @@ def fitting_name_width(columns: int) -> int | None:
     return min(NAME_WIDTH_MAX, available)
 
 
-def update_states(
-    vms: list[VM], running: set[str], shutoff: set[str], now: float
-) -> None:
+def update_states(vms: list[VM], inventory: Inventory, now: float) -> None:
     """Advance tracked VMs' states from one full domain inventory.
 
-    Only guests confirmed in the shutoff set count as OFF. A tracked guest
-    that is neither running nor shut off (paused, pmsuspended, crashed...)
-    is surfaced as SUSPENDED instead of being silently celebrated as off.
+    Only guests confirmed off (listed as shut off, or transient and gone)
+    count as OFF. A tracked guest that is neither running nor confirmed off
+    (paused, pmsuspended, crashed...) is surfaced as SUSPENDED instead of
+    being silently celebrated as off.
     """
     for vm in vms:
         if vm.state is VMState.OFF:
             continue
-        if vm.name in shutoff:
+        if vm.confirmed_off(inventory):
             vm.state = VMState.OFF
             vm.stopped_at = now
-        elif vm.name in running:
+        elif vm.name in inventory.running:
             # e.g. resumed after being suspended; back to ordinary waiting.
             if vm.state is VMState.SUSPENDED:
                 vm.state = VMState.SHUTDOWN_SENT
@@ -348,28 +422,54 @@ def update_states(
 
 
 def main() -> int:
-    # When piped, stdout would otherwise be block-buffered and interleave
-    # out of order with the (unbuffered) stderr warnings in redirected logs.
-    if not sys.stdout.isatty() and hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(line_buffering=True)
+    # When piped, stdout (and, before Python 3.9, stderr) would otherwise be
+    # block-buffered and the two would interleave out of order in
+    # redirected logs.
+    for stream in (sys.stdout, sys.stderr):
+        if not stream.isatty() and hasattr(stream, "reconfigure"):
+            stream.reconfigure(line_buffering=True)
 
-    print("Checking for running Virtual Machines...")
+    print(f"Checking for running Virtual Machines on {libvirt_uri()}...")
 
     signals_sent = 0
 
     try:
         try:
             running_names = get_running_vms()
+            stuck_names = get_stuck_vms()
+            transient_names = get_transient_vms()
         except Exception as exc:  # noqa: BLE001 - mapped below
-            message, _fatal = describe_virsh_failure(exc)
-            print(message, file=sys.stderr)
+            detail, _fatal = describe_virsh_failure(exc)
+            eprint(f"ERROR: {detail}")
+            return 1
+
+        if stuck_names:
+            # A guest that is alive but not running cannot act on a shutdown
+            # signal, and patching the hypervisor would kill it uncleanly.
+            # Stop before touching anything so it can be dealt with first.
+            eprint(
+                "ERROR: The following VMs are paused, suspended or otherwise "
+                "not running, so they cannot act on a shutdown signal:"
+            )
+            for name in stuck_names:
+                eprint(f"    {name}")
+            eprint()
+            eprint(
+                "No shutdown signals were sent. Check each with 'virsh domstate "
+                "<vm_name> --reason', then resume it ('virsh resume <vm_name>', "
+                "or 'virsh dompmwakeup <vm_name>' if pmsuspended) or force it "
+                "off ('virsh destroy <vm_name>'), and re-run this script."
+            )
             return 1
 
         if not running_names:
             print("No running VMs found.")
             return 0
 
-        vms = [VM(name=name) for name in running_names]
+        vms = [
+            VM(name=name, transient=name in transient_names)
+            for name in running_names
+        ]
 
         print("Initiating graceful shutdown for the following VMs:")
         for vm in vms:
@@ -381,7 +481,7 @@ def main() -> int:
         failed: list[str] = []
         for vm in vms:
             print(f"Sending shutdown signal to: {vm.name}")
-            outcome = send_shutdown(vm.name)
+            outcome = send_shutdown(vm)
             if outcome is SignalResult.SENT:
                 vm.state = VMState.SHUTDOWN_SENT
                 vm.shutdown_sent_at = time.monotonic()
@@ -398,10 +498,10 @@ def main() -> int:
             # only produce a misleading "timed out" result; the VMs that did get
             # the signal keep shutting down in the background.
             print("----------------------------------------------------")
-            print("ERROR: The following VMs could not be shut down gracefully:")
+            eprint("ERROR: The following VMs could not be shut down gracefully:")
             for name in failed:
-                print(f"    {name}")
-            print("Check them with 'virsh list' / 'virsh console <vm_name>'.")
+                eprint(f"    {name}")
+            eprint("Check them with 'virsh list' / 'virsh console <vm_name>'.")
             return 1
         print("----------------------------------------------------")
 
@@ -432,32 +532,30 @@ def main() -> int:
 
             if now - last_poll >= CHECK_INTERVAL_SECONDS:
                 try:
-                    running, shutoff = poll_domain_states()
+                    inventory = poll_domain_states()
                 except Exception as exc:  # noqa: BLE001 - mapped below
-                    message, fatal = describe_virsh_failure(exc)
+                    detail, fatal = describe_virsh_failure(exc)
                     if fatal:
-                        print(message, file=sys.stderr)
+                        eprint(f"ERROR: {detail}")
                         return 1
                     consecutive_poll_failures += 1
                     notice = (
                         f"WARNING (poll {consecutive_poll_failures}/"
-                        f"{MAX_CONSECUTIVE_POLL_FAILURES}): "
-                        f"{message.removeprefix('WARNING: ')}"
+                        f"{MAX_CONSECUTIVE_POLL_FAILURES}): {detail}"
                     )
                     if not (repaint_ok and in_place_used):
-                        print(message, file=sys.stderr)
+                        eprint(f"WARNING: {detail}")
                     if consecutive_poll_failures >= MAX_CONSECUTIVE_POLL_FAILURES:
-                        print(
+                        eprint(
                             f"ERROR: 'virsh list' failed "
-                            f"{consecutive_poll_failures} times in a row; giving up.",
-                            file=sys.stderr,
+                            f"{consecutive_poll_failures} times in a row; giving up."
                         )
                         return 1
                 else:
                     consecutive_poll_failures = 0
                     notice = None
                     last_poll = now
-                    update_states(vms, running, shutoff, now)
+                    update_states(vms, inventory, now)
 
             term = shutil.get_terminal_size()
             name_width = fitting_name_width(term.columns)
@@ -502,15 +600,13 @@ def main() -> int:
                 # One final confirmation poll so a VM that stopped in the gap
                 # between the last poll and the deadline is not reported as
                 # having failed.
+                final_poll_warning = None
                 try:
-                    running, shutoff = poll_domain_states()
-                    update_states(vms, running, shutoff, now)
+                    update_states(vms, poll_domain_states(), now)
                 except Exception as exc:  # noqa: BLE001 - mapped below
-                    message, _fatal = describe_virsh_failure(exc)
-                    print(
-                        "WARNING: final confirmation poll failed "
-                        f"({message.removeprefix('WARNING: ')})",
-                        file=sys.stderr,
+                    detail, _fatal = describe_virsh_failure(exc)
+                    final_poll_warning = (
+                        f"WARNING: final confirmation poll failed ({detail})"
                     )
 
                 suspended_before = [
@@ -526,6 +622,10 @@ def main() -> int:
                         rendered_lines,
                         name_width + FIXED_LINE_OVERHEAD,
                     )
+                # Printed only after the repaint: a line written below the
+                # in-place block before it would be painted over.
+                if final_poll_warning:
+                    eprint(final_poll_warning)
                 break
 
             time.sleep(DISPLAY_REFRESH_SECONDS)
@@ -534,21 +634,24 @@ def main() -> int:
 
         remaining = [vm for vm in vms if vm.state is VMState.TIMED_OUT]
         if remaining:
-            print(
+            eprint(
                 "WARNING: Time-out reached. The following VMs failed to shut down "
                 "gracefully:"
             )
             for vm in remaining:
-                print(f"    {vm.name}")
-            print()
-            print(
+                eprint(f"    {vm.name}")
+            eprint()
+            eprint(
                 "Action required: Log into the guests to check for hung processes, "
                 "or use 'virsh destroy <vm_name>' to force a hard power-off."
             )
             if any(vm.name in suspended_before for vm in remaining):
-                print(
-                    "Note: some of these were paused/suspended rather than off; "
-                    "'virsh resume <vm_name>' lets them process the shutdown signal."
+                eprint(
+                    "Note: some of these were paused, suspended or crashed rather "
+                    "than off; 'virsh domstate <vm_name> --reason' shows which. A "
+                    "paused guest needs 'virsh resume <vm_name>' (a pmsuspended "
+                    "one 'virsh dompmwakeup <vm_name>') before it can act on the "
+                    "shutdown signal."
                 )
             return 1
 
@@ -556,38 +659,43 @@ def main() -> int:
         # tracked VM that powered off and then restarted must not green-light
         # a hypervisor patch -- and neither may one that is alive but not
         # running (paused, pmsuspended, crashed), which a running-only check
-        # would silently wave through.
+        # would silently wave through, or any VM that came up during the run.
         try:
-            running_now, shutoff_now = poll_domain_states()
+            final = poll_domain_states()
         except Exception as exc:  # noqa: BLE001 - mapped below
-            message, _fatal = describe_virsh_failure(exc)
-            print(
-                f"ERROR: Could not verify final VM states: "
-                f"{message.removeprefix('WARNING: ')}"
-            )
-            print("Refusing to report success without verification.")
+            detail, _fatal = describe_virsh_failure(exc)
+            eprint(f"ERROR: Could not verify final VM states: {detail}")
+            eprint("Refusing to report success without verification.")
             return 1
 
-        restarted = sorted(vm.name for vm in vms if vm.name in running_now)
+        restarted = sorted(vm.name for vm in vms if vm.name in final.running)
         unconfirmed = sorted(
             vm.name for vm in vms
-            if vm.name not in running_now and vm.name not in shutoff_now
+            if vm.name not in final.running and not vm.confirmed_off(final)
         )
-        if restarted or unconfirmed:
+        appeared = sorted(final.alive() - {vm.name for vm in vms})
+        if restarted or unconfirmed or appeared:
             if restarted:
-                print("ERROR: The following VMs shut down but have started again:")
+                eprint("ERROR: The following VMs shut down but have started again:")
                 for name in restarted:
-                    print(f"    {name}")
+                    eprint(f"    {name}")
             if unconfirmed:
-                print(
+                eprint(
                     "ERROR: The following VMs could not be confirmed shut off "
                     "(they may be paused, suspended, or in an unknown state):"
                 )
                 for name in unconfirmed:
-                    print(f"    {name}")
-                print("Check each with 'virsh domstate <vm_name>'.")
-            print()
-            print(
+                    eprint(f"    {name}")
+                eprint("Check each with 'virsh domstate <vm_name>'.")
+            if appeared:
+                eprint(
+                    "ERROR: The following VMs were not running when this script "
+                    "started but are up now:"
+                )
+                for name in appeared:
+                    eprint(f"    {name}")
+            eprint()
+            eprint(
                 "Action required: Resolve them (shut down, or resume and shut"
                 " down) before patching the hypervisor."
             )
