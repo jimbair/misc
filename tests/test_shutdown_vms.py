@@ -2,11 +2,12 @@
 """Unit tests for shutdown_vms.py"""
 
 import importlib.util
+import io
 import os
 import subprocess
 import sys
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -381,8 +382,51 @@ class TestSendShutdown(unittest.TestCase):
         self.assertIs(self._send(fake), shutdown_vms.SignalResult.FAILED)
 
 
+class TestCommandLine(unittest.TestCase):
+    """Tests for the command line, where -h/--help is the only option.
+    Asking for help must not shut anything down, and neither may an
+    argument the script has no option for."""
+
+    def _exit(self, *argv):
+        """Run main() with `argv`, which must exit without calling virsh.
+        Returns (exit status, stdout, stderr)."""
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(shutdown_vms.subprocess, "run") as run, \
+             redirect_stdout(stdout), redirect_stderr(stderr), \
+             self.assertRaises(SystemExit) as caught:
+            shutdown_vms.main(list(argv))
+        run.assert_not_called()
+        return caught.exception.code, stdout.getvalue(), stderr.getvalue()
+
+    def test_help_documents_the_run_without_touching_vms(self):
+        # Before -h/--help existed, `shutdown_vms.py --help` shut down
+        # every VM on the host.
+        status, out, err = self._exit("--help")
+        self.assertEqual(status, 0)
+        self.assertEqual(err, "")
+        self.assertIn("usage:", out)
+        self.assertIn(f"{shutdown_vms.TIMEOUT_SECONDS:g}s", out)
+        self.assertIn("LIBVIRT_DEFAULT_URI", out)
+        self.assertIn(shutdown_vms.DEFAULT_LIBVIRT_URI, out)
+        self.assertIn("exit status:", out)
+
+    def test_short_option_matches_long(self):
+        self.assertEqual(self._exit("-h"), self._exit("--help"))
+
+    def test_other_arguments_are_rejected(self):
+        # Ignoring them would be worse: `shutdown_vms.py web01` would shut
+        # down every VM, not just web01.
+        status, out, err = self._exit("web01")
+        self.assertEqual(status, 2)
+        self.assertEqual(out, "")
+        self.assertIn("unrecognized arguments: web01", err)
+
+
 class TestMain(unittest.TestCase):
-    """Integration-style tests for main(), mocking subprocess and time."""
+    """Integration-style tests for main(), mocking subprocess and time.
+
+    Each test passes main() an empty argv: called without one, it would
+    parse the test runner's own command line."""
 
     @contextmanager
     def _runtime(self, tty=True, columns=200, lines=100):
@@ -410,7 +454,7 @@ class TestMain(unittest.TestCase):
              patch.object(shutdown_vms.subprocess, "run", side_effect=fake), \
              patch.object(shutdown_vms.sys.stdout, "write"), \
              patch("builtins.print", side_effect=capture):
-            result = shutdown_vms.main()
+            result = shutdown_vms.main([])
         return result, "\n".join(printed)
 
     def setUp(self):
@@ -440,7 +484,7 @@ class TestMain(unittest.TestCase):
         with self._runtime(), patch.object(
             shutdown_vms.sys.stdout, "write", side_effect=lambda s: writes.append(s)
         ):
-            shutdown_vms.main()
+            shutdown_vms.main([])
         repaints = sum(1 for w in writes if "elapsed" in w)
         self.assertEqual(repaints, 7)
         self.assertEqual(fake.polls, 3)
@@ -488,7 +532,7 @@ class TestMain(unittest.TestCase):
         with self._runtime(), patch.object(
             shutdown_vms.sys.stdout, "write", side_effect=lambda s: writes.append(s)
         ):
-            result = shutdown_vms.main()
+            result = shutdown_vms.main([])
         self.assertEqual(result, 0)
         output = "".join(writes)
         self.assertIn("1/3", output)
@@ -555,7 +599,7 @@ class TestMain(unittest.TestCase):
         with self._runtime(columns=40), patch.object(
             shutdown_vms.sys.stdout, "write", side_effect=lambda s: writes.append(s)
         ):
-            result = shutdown_vms.main()
+            result = shutdown_vms.main([])
         self.assertEqual(result, 0)
         output = "".join(writes)
         # Two append blocks (initial + one state change), two "elapsed"

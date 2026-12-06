@@ -38,10 +38,12 @@ Requires Python 3.7+.
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
 import sys
+import textwrap
 import time
 from dataclasses import dataclass
 from enum import Enum
@@ -421,7 +423,40 @@ def update_states(vms: list[VM], inventory: Inventory, now: float) -> None:
             vm.state = VMState.SUSPENDED
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Command-line parser: -h/--help is the only option. Parsing also
+    rejects any other argument instead of ignoring it, so
+    `shutdown_vms.py web01` fails rather than shutting down every VM."""
+    description = textwrap.dedent(f"""\
+        Gracefully shut down every running KVM virtual machine, e.g. before
+        patching the hypervisor.
+
+        Sends an ACPI shutdown signal to each running VM, then shows a live
+        status table until all of them have powered off or {TIMEOUT_SECONDS:g}s have passed.
+        It exits 0 only when every VM on the host is confirmed shut off, so
+        the exit status can gate the patch. If any VM is paused or suspended,
+        nothing is shut down: such a guest cannot act on the signal, so
+        resume it or force it off first.""")
+    epilog = textwrap.dedent(f"""\
+        environment:
+          LIBVIRT_DEFAULT_URI  libvirt connection to manage (default: {DEFAULT_LIBVIRT_URI})
+
+        exit status:
+          0    every VM is shut off
+          1    some VM is not confirmed shut off, or virsh failed (details on stderr)
+          2    invalid command-line arguments
+          130  interrupted (Ctrl-C); VMs already signalled keep shutting down""")
+    return argparse.ArgumentParser(
+        description=description,
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Exits here for -h/--help (0) or a stray argument (2), before any virsh call.
+    build_parser().parse_args(argv)
+
     # When piped, stdout (and, before Python 3.9, stderr) would otherwise be
     # block-buffered and the two would interleave out of order in
     # redirected logs.
