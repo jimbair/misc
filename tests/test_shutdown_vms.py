@@ -273,16 +273,20 @@ class FakeVirsh:
     snapshot. Startup discovery and send_shutdown()'s already-off re-check
     each start a poll too.
 
-    `virsh shutdown NAME` succeeds unless `shutdown` maps NAME to a
-    non-zero exit status or to an exception to raise. Every argv is
-    recorded in `calls`. Accepts **kwargs so the timeout/check/capture
-    options the script passes don't break the stub.
+    `virsh shutdown [--] NAME` succeeds unless `shutdown` maps NAME to a
+    non-zero exit status or to an exception to raise. Each call first
+    takes `shutdown_seconds` of virtual time on `clock`, when one is set
+    (TestMain sets it), as a call through a guest agent can block. Every
+    argv is recorded in `calls`. Accepts **kwargs so the
+    timeout/check/capture options the script passes don't break the stub.
     """
 
-    def __init__(self, snapshots, transient=(), shutdown=None):
+    def __init__(self, snapshots, transient=(), shutdown=None, shutdown_seconds=0.0):
         self.snapshots = list(snapshots)
         self.transient = set(transient)
         self.shutdown = dict(shutdown or {})
+        self.shutdown_seconds = shutdown_seconds
+        self.clock = None
         self.polls = 0
         self.calls = []
         self._snapshot = {}
@@ -326,12 +330,19 @@ class FakeVirsh:
             # Like virsh: one name per line, then a blank line.
             result.stdout = "".join(f"{name}\n" for name in names) + "\n"
         elif args[0] == "shutdown":
-            outcome = self.shutdown.get(args[1], 0)
+            # Like virsh, a "--" ends the options; the domain name follows.
+            names = args[1:]
+            if names[:1] == ["--"]:
+                names = names[1:]
+            (name,) = names
+            if self.clock is not None:
+                self.clock.sleep(self.shutdown_seconds)
+            outcome = self.shutdown.get(name, 0)
             if isinstance(outcome, BaseException):
                 raise outcome
             result.returncode = outcome
             if outcome:
-                result.stderr = f"error: Failed to shutdown domain '{args[1]}'\n"
+                result.stderr = f"error: Failed to shutdown domain '{name}'\n"
         return result
 
 
@@ -339,8 +350,8 @@ class TestSendShutdown(unittest.TestCase):
     """Tests for send_shutdown(), whose result decides whether a VM is
     waited on, already off, or a reason to stop before waiting."""
 
-    def _send(self, fake, transient=False):
-        vm = shutdown_vms.VM(name="web01", transient=transient)
+    def _send(self, fake, transient=False, name="web01"):
+        vm = shutdown_vms.VM(name=name, transient=transient)
         with patch.object(shutdown_vms.subprocess, "run", side_effect=fake), \
              patch("builtins.print"):
             return shutdown_vms.send_shutdown(vm)
@@ -374,12 +385,23 @@ class TestSendShutdown(unittest.TestCase):
         )
         self.assertIs(self._send(fake), shutdown_vms.SignalResult.FAILED)
 
-    def test_timeout_is_a_failure(self):
+    def test_timeout_is_no_answer(self):
+        # Not an ordinary failure: libvirt outlasted its own limits, so
+        # main() stops instead of trying the remaining VMs.
         fake = FakeVirsh(
             [(["web01"], [])],
-            shutdown={"web01": subprocess.TimeoutExpired(["virsh"], 10)},
+            shutdown={"web01": subprocess.TimeoutExpired(["virsh"], 90)},
         )
-        self.assertIs(self._send(fake), shutdown_vms.SignalResult.FAILED)
+        self.assertIs(self._send(fake), shutdown_vms.SignalResult.NO_ANSWER)
+
+    def test_name_is_passed_after_end_of_options(self):
+        # virsh reads any argument starting with "--" as an option: without
+        # the "--", a VM named "--domain=db01" would shut down db01 instead.
+        fake = FakeVirsh([(["--domain=db01", "db01"], [])])
+        self.assertIs(
+            self._send(fake, name="--domain=db01"), shutdown_vms.SignalResult.SENT
+        )
+        self.assertEqual(fake.calls[-1][3:], ["shutdown", "--", "--domain=db01"])
 
 
 class TestCommandLine(unittest.TestCase):
@@ -442,18 +464,20 @@ class TestMain(unittest.TestCase):
             yield clock
 
     def _run_main(self, fake, **runtime):
-        """Run main() against `fake` in a pinned runtime. Returns the exit
-        code and everything it print()ed, stdout and stderr alike; the
-        cursor-addressed status block is swallowed."""
+        """Run main() against `fake` in a pinned runtime, sharing its clock
+        with `fake`. Returns the exit code and everything it print()ed,
+        stdout and stderr alike; the cursor-addressed status block is
+        swallowed."""
         printed = []
 
         def capture(*args, **kwargs):
             printed.append(" ".join(str(arg) for arg in args))
 
-        with self._runtime(**runtime), \
+        with self._runtime(**runtime) as clock, \
              patch.object(shutdown_vms.subprocess, "run", side_effect=fake), \
              patch.object(shutdown_vms.sys.stdout, "write"), \
              patch("builtins.print", side_effect=capture):
+            fake.clock = clock
             result = shutdown_vms.main([])
         return result, "\n".join(printed)
 
@@ -475,8 +499,9 @@ class TestMain(unittest.TestCase):
         # CHECK_INTERVAL bumped to 1.0 (== TIMEOUT) so the decoupling is
         # provable: with a virtual clock, TIMEOUT=1.0 and REFRESH=0.2 give
         # exactly six refresh ticks plus the final "timed out" repaint,
-        # while virsh is queried only for discovery, the one scheduled
-        # poll at t=1.0, and the mandatory final confirmation.
+        # while virsh is queried only for discovery, the first poll as the
+        # wait starts, the one scheduled poll at t=1.0, and the mandatory
+        # final confirmation.
         shutdown_vms.CHECK_INTERVAL_SECONDS = 1.0
         fake = FakeVirsh([(["build-runner"], [])])
         mock_run.side_effect = fake
@@ -487,7 +512,7 @@ class TestMain(unittest.TestCase):
             shutdown_vms.main([])
         repaints = sum(1 for w in writes if "elapsed" in w)
         self.assertEqual(repaints, 7)
-        self.assertEqual(fake.polls, 3)
+        self.assertEqual(fake.polls, 4)
         self.assertGreater(repaints, fake.polls)
 
     def test_no_vms_running_exits_zero(self):
@@ -529,9 +554,11 @@ class TestMain(unittest.TestCase):
             ([], ["web01"]),
         ])
         writes = []
+        # The first blip comes before the status block is first drawn, so
+        # its warning also goes to stderr; keep that out of the test output.
         with self._runtime(), patch.object(
             shutdown_vms.sys.stdout, "write", side_effect=lambda s: writes.append(s)
-        ):
+        ), redirect_stderr(io.StringIO()):
             result = shutdown_vms.main([])
         self.assertEqual(result, 0)
         output = "".join(writes)
@@ -594,7 +621,11 @@ class TestMain(unittest.TestCase):
         # At 40 columns the status table cannot fit; the script must fall
         # back to append-style output (printed only on state change, never
         # cursor-addressed) instead of corrupting the screen.
-        mock_run.side_effect = FakeVirsh([(["web01"], []), ([], ["web01"])])
+        # Discovery, then web01 still running at the first poll and off at
+        # the next one.
+        mock_run.side_effect = FakeVirsh(
+            [(["web01"], []), (["web01"], []), ([], ["web01"])]
+        )
         writes = []
         with self._runtime(columns=40), patch.object(
             shutdown_vms.sys.stdout, "write", side_effect=lambda s: writes.append(s)
@@ -700,9 +731,48 @@ class TestMain(unittest.TestCase):
         self.assertIn("could not be shut down gracefully", output)
         # web01 still got its signal, and the only polls were discovery and
         # db01's already-off re-check: no waiting.
-        signalled = [c[4] for c in fake.calls if c[3] == "shutdown"]
+        signalled = [c[-1] for c in fake.calls if c[3] == "shutdown"]
         self.assertEqual(signalled, ["web01", "db01"])
         self.assertEqual(fake.polls, 2)
+
+    def test_shutdown_timeout_stops_signalling_the_rest(self):
+        # A `virsh shutdown` that outlasts SHUTDOWN_TIMEOUT_SECONDS means
+        # libvirt is most likely stuck: rather than wait that long again for
+        # each remaining VM, report them as not signalled and stop.
+        fake = FakeVirsh(
+            [(["web01", "db01", "build-runner"], [])],
+            shutdown={"web01": subprocess.TimeoutExpired(["virsh"], 90)},
+        )
+        result, output = self._run_main(fake)
+        self.assertEqual(result, 1)
+        self.assertIn("were not sent a shutdown signal", output)
+        report = output.split("were not sent a shutdown signal", 1)[1]
+        self.assertIn("db01", report)
+        self.assertIn("build-runner", report)
+        signalled = [c[-1] for c in fake.calls if c[3] == "shutdown"]
+        self.assertEqual(signalled, ["web01"])
+        self.assertEqual(fake.polls, 1)  # discovery only: no re-check, no waiting
+
+    def test_timeout_counts_from_the_last_signal(self):
+        # Through a guest agent, `virsh shutdown` returns only once the
+        # guest stops its agent, so sending the signals can take a while:
+        # here 1.0s for two VMs, the whole TIMEOUT. Both power off 0.5s
+        # into the wait, which must count as in time. Intervals that are
+        # exact in binary keep the virtual clock free of rounding.
+        shutdown_vms.CHECK_INTERVAL_SECONDS = 0.25
+        shutdown_vms.DISPLAY_REFRESH_SECONDS = 0.25
+        fake = FakeVirsh(
+            [
+                (["web01", "db01"], []),  # discovery
+                (["web01", "db01"], []),  # first poll, as the wait starts
+                (["web01", "db01"], []),
+                ([], ["web01", "db01"]),
+            ],
+            shutdown_seconds=0.5,
+        )
+        result, output = self._run_main(fake)
+        self.assertEqual(result, 0)
+        self.assertNotIn("Time-out reached", output)
 
     def test_virsh_missing_at_startup_exits_one(self):
         result, output = self._run_main(FakeVirsh([FileNotFoundError("virsh")]))

@@ -2,7 +2,7 @@
 """Graceful KVM Virtual Machine Shutdown Script
 
 Helps with patching the hypervisor when the automatic reboot handling acts
-a bit funny. Sends ACPI shutdown to all running VMs, then displays a live
+a bit funny. Asks all running VMs to shut down, then displays a live
 per-VM status table (state + elapsed time) until everything is off or the
 timeout is reached. Only VMs that were running when the script started are
 waited on; VMs started on the host during the wait do not keep it waiting,
@@ -25,9 +25,9 @@ startup is up now, it reports the VM and exits 1 so the hypervisor is not
 patched over a live guest. A transient VM counts as shut off once it no
 longer exists, since that is what a clean shutdown does to it.
 
-Transient `virsh list` failures are tolerated (up to
-MAX_CONSECUTIVE_POLL_FAILURES in a row) so one libvirt hiccup does not
-abort an otherwise healthy shutdown.
+Transient `virsh list` failures while waiting are tolerated (the script
+gives up at MAX_CONSECUTIVE_POLL_FAILURES in a row) so one libvirt hiccup
+does not abort an otherwise healthy shutdown.
 
 On terminals too narrow or short for the in-place status block, the
 display degrades to append-style output (one block per state change)
@@ -48,7 +48,8 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 
-# Maximum time (in seconds) to wait for all VMs to power off
+# Maximum time (in seconds) to wait for all VMs to power off, counted from
+# when the last shutdown signal has been sent.
 TIMEOUT_SECONDS = 300.0
 CHECK_INTERVAL_SECONDS = 1.0
 
@@ -57,12 +58,20 @@ CHECK_INTERVAL_SECONDS = 1.0
 # feel real-time instead of jumping only when a VM's state changes.
 DISPLAY_REFRESH_SECONDS = 1.0
 
-# How long to wait for a single `virsh` invocation before giving up, so a
-# wedged libvirt daemon cannot hang this script forever.
+# How long to wait for a single `virsh list` before giving up, so a wedged
+# libvirt daemon cannot hang this script forever.
 VIRSH_TIMEOUT_SECONDS = 10.0
 
-# Consecutive failed `virsh list` polls tolerated inside the wait loop
-# before giving up. One blip (e.g. "Failed to connect to the hypervisor")
+# How long to wait for a single `virsh shutdown`. When a VM's guest agent is
+# running, libvirt sends the request through it; the agent never confirms
+# success, so libvirt waits until the guest powers off or the agent goes
+# away, for up to 65s (5s to reach the agent, 60s for the shutdown) before
+# falling back to ACPI. A call still running past this limit almost
+# certainly means libvirt itself is stuck.
+SHUTDOWN_TIMEOUT_SECONDS = 90.0
+
+# The script gives up when this many `virsh list` polls in a row fail
+# inside the wait loop. One blip (e.g. "Failed to connect to the hypervisor")
 # should not kill a five-minute operation; a persistent outage should.
 MAX_CONSECUTIVE_POLL_FAILURES = 3
 
@@ -106,7 +115,9 @@ def colorize(text: str, color: str) -> str:
 
 
 def eprint(*args: object) -> None:
-    """print() to stderr, where every ERROR/WARNING line goes."""
+    """print() to stderr, where ERROR/WARNING messages go. The one exception
+    is a poll warning while the status table is drawn in place: it is shown
+    inside the table instead."""
     print(*args, file=sys.stderr)
 
 
@@ -121,11 +132,12 @@ class VMState(Enum):
 
 
 class SignalResult(Enum):
-    """Outcome of an ACPI shutdown request for a single VM."""
+    """Outcome of a shutdown request for a single VM."""
 
     SENT = "sent"
     ALREADY_OFF = "already off"
     FAILED = "failed"
+    NO_ANSWER = "no answer"  # virsh outlasted SHUTDOWN_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -161,7 +173,8 @@ class VM:
         return self.transient and self.name not in inventory.present
 
     def elapsed(self, now: float) -> float:
-        """Seconds since the shutdown signal was sent, or 0 if not yet sent."""
+        """Seconds from the shutdown signal until the VM stopped (or until
+        `now`, while it has not), or 0 if no signal was sent."""
         if self.shutdown_sent_at is None:
             return 0.0
         end = self.stopped_at if self.stopped_at is not None else now
@@ -235,7 +248,8 @@ def get_stuck_vms() -> list[str]:
 
 
 def get_transient_vms() -> set[str]:
-    """Return the names of transient (started but never defined) domains."""
+    """Return the names of transient domains (running, with no persistent
+    definition)."""
     return set(_virsh_list_names("--transient"))
 
 
@@ -256,11 +270,12 @@ def poll_domain_states() -> Inventory:
 
 
 def describe_virsh_failure(exc: BaseException) -> tuple[str, bool]:
-    """Map a virsh failure to (detail, is_fatal). The detail carries no
-    ERROR/WARNING prefix; callers add the one that fits their context.
+    """Map a failed `virsh list` call to (detail, is_fatal). The detail
+    carries no ERROR/WARNING prefix; callers add the one that fits their
+    context.
 
-    Fatal means retrying cannot help (the binary is gone/unrunnable in a
-    new way); everything else is worth tolerating briefly.
+    Fatal means retrying cannot help (the binary is missing or not
+    executable); everything else is worth tolerating briefly.
     """
     if isinstance(exc, FileNotFoundError):
         return ("'virsh' was not found on this system.", True)
@@ -281,17 +296,20 @@ def describe_virsh_failure(exc: BaseException) -> tuple[str, bool]:
 
 
 def send_shutdown(vm: VM) -> SignalResult:
-    """Send the ACPI shutdown signal to a single VM and report the outcome.
+    """Ask a single VM to shut down and report the outcome. libvirt picks
+    the method: the guest agent when one is running, else ACPI.
 
     Diagnostics are printed directly; the return value tells the caller how
     to track this VM.
     """
     try:
         result = subprocess.run(
-            virsh_cmd("shutdown", vm.name),
+            # "--" ends option parsing: virsh reads any argument starting
+            # with "--" as an option, and libvirt allows VM names like that.
+            virsh_cmd("shutdown", "--", vm.name),
             capture_output=True,
             text=True,
-            timeout=VIRSH_TIMEOUT_SECONDS,
+            timeout=SHUTDOWN_TIMEOUT_SECONDS,
         )
     except OSError as exc:  # missing or unrunnable virsh binary
         eprint(f"WARNING: Could not run 'virsh' ({exc}); cannot shut down {vm.name}.")
@@ -299,9 +317,9 @@ def send_shutdown(vm: VM) -> SignalResult:
     except subprocess.TimeoutExpired:
         eprint(
             f"WARNING: 'virsh shutdown {vm.name}' timed out after "
-            f"{VIRSH_TIMEOUT_SECONDS:g}s."
+            f"{SHUTDOWN_TIMEOUT_SECONDS:g}s."
         )
-        return SignalResult.FAILED
+        return SignalResult.NO_ANSWER
 
     if result.returncode == 0:
         return SignalResult.SENT
@@ -431,8 +449,9 @@ def build_parser() -> argparse.ArgumentParser:
         Gracefully shut down every running KVM virtual machine, e.g. before
         patching the hypervisor.
 
-        Sends an ACPI shutdown signal to each running VM, then shows a live
-        status table until all of them have powered off or {TIMEOUT_SECONDS:g}s have passed.
+        Sends a shutdown signal to each running VM (through its guest agent
+        if one is running, else ACPI), then shows a live status table until
+        all of them have powered off or {TIMEOUT_SECONDS:g}s have passed.
         It exits 0 only when every VM on the host is confirmed shut off, so
         the exit status can gate the patch. If any VM is paused or suspended,
         nothing is shut down: such a guest cannot act on the signal, so
@@ -511,15 +530,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"    {vm.name}")
         print("----------------------------------------------------")
 
-        shutdown_time = time.monotonic()
-
         failed: list[str] = []
-        for vm in vms:
+        not_signalled: list[str] = []
+        for index, vm in enumerate(vms):
             print(f"Sending shutdown signal to: {vm.name}")
+            # Stamped before the call: a guest agent gets the request near the
+            # start of a call that can then block for a minute.
+            sent_at = time.monotonic()
             outcome = send_shutdown(vm)
             if outcome is SignalResult.SENT:
                 vm.state = VMState.SHUTDOWN_SENT
-                vm.shutdown_sent_at = time.monotonic()
+                vm.shutdown_sent_at = sent_at
                 signals_sent += 1
             elif outcome is SignalResult.ALREADY_OFF:
                 # It powered off between the initial list and now.
@@ -527,31 +548,51 @@ def main(argv: list[str] | None = None) -> int:
                 vm.stopped_at = time.monotonic()
             else:
                 failed.append(vm.name)
+                if outcome is SignalResult.NO_ANSWER:
+                    # libvirt outlasted its own limits, so it is most likely
+                    # stuck: stop here rather than wait that long again for
+                    # every remaining VM.
+                    not_signalled = [other.name for other in vms[index + 1:]]
+                    break
 
         if failed:
-            # These VMs were never asked to shut down, so waiting them out would
-            # only produce a misleading "timed out" result; the VMs that did get
-            # the signal keep shutting down in the background.
+            # These VMs were never asked to shut down (or, after a timeout, may
+            # not have been), so waiting them out would only produce a
+            # misleading "timed out" result; the VMs that did get the signal
+            # keep shutting down in the background.
             print("----------------------------------------------------")
             eprint("ERROR: The following VMs could not be shut down gracefully:")
             for name in failed:
                 eprint(f"    {name}")
+            if not_signalled:
+                eprint(
+                    "ERROR: Gave up after 'virsh shutdown' timed out; these VMs "
+                    "were not sent a shutdown signal:"
+                )
+                for name in not_signalled:
+                    eprint(f"    {name}")
             eprint("Check them with 'virsh list' / 'virsh console <vm_name>'.")
             return 1
         print("----------------------------------------------------")
 
-        # Render the initial status block, then redraw it in place on every
-        # display tick. `virsh` is only re-polled every CHECK_INTERVAL_SECONDS;
-        # the display itself refreshes faster (DISPLAY_REFRESH_SECONDS) so the
-        # elapsed-time counters visibly tick up in real time between polls.
+        # Start the clock only once every request is out: with guest agents,
+        # sending them can take a while, and that time must not come out of
+        # the last VMs' share of the timeout.
+        shutdown_time = time.monotonic()
+
+        # Render the initial status block, then redraw it in place every
+        # DISPLAY_REFRESH_SECONDS so the elapsed-time counters keep ticking
+        # between state changes. `virsh` is re-polled whenever at least
+        # CHECK_INTERVAL_SECONDS have passed since the last successful poll.
         #
         # Only the VMs we are tracking decide when the wait ends: unrelated VMs
-        # that start on the host during the wait are not this script's concern.
+        # that start on the host during the wait do not keep it waiting, though
+        # the final check below still refuses success while they are up.
         #
         # If the terminal is too narrow or short for the in-place block (or
         # stdout is not a TTY), fall back to append-style output: a fresh block
-        # is printed only when something actually changes, keeping logs clean
-        # and narrow screens uncorrupted.
+        # is printed only when a VM's state changes, keeping logs clean and
+        # narrow screens uncorrupted.
         rendered_lines = 0
         repaint_ok = tty_enabled()
         in_place_used = False
@@ -559,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
         notice: str | None = None
         consecutive_poll_failures = 0
         suspended_before: list[str] = []
-        last_poll = shutdown_time
+        last_poll = float("-inf")  # poll on the first pass
 
         while True:
             now = time.monotonic()
@@ -618,9 +659,10 @@ def main(argv: list[str] | None = None) -> int:
                     name_width + FIXED_LINE_OVERHEAD,
                 )
             else:
-                # Degraded mode. Stick with it for the rest of the run: once the
-                # block has been appended (or the window resized mid-run), trying
-                # to repaint in place would corrupt the scrollback.
+                # Degraded mode. Once in-place painting has been used, stay here
+                # for the rest of the run: after a resize, repainting over the
+                # old block could corrupt the scrollback. (Until then, a window
+                # that grows large enough switches to painting a fresh block.)
                 repaint_ok = repaint_ok and not in_place_used
                 if signature != previous_signature:
                     for line in lines:
