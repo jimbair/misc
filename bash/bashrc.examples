@@ -2,37 +2,29 @@
 # .bashrc or .bash_profile to make life easier.
 
 # Dynamic setup of server aliases
-# If you have a server named 'backup1' in your ~.ssh/config file
+# If you have a server named 'backup1' in your ~/.ssh/config file
 # it will allow you to simply run 'backup1' to ssh into the system
 # based on your SSH config.
 #
-# Gracefully exits if no file or results found.
+# Gracefully does nothing if no file or results found.
 sshConfig="${HOME}/.ssh/config"
 if [ -s "${sshConfig}" ]; then
-    hosts="$(egrep -i '^host ' ${sshConfig} | grep -v '*' | cut -d ' ' -f 2)"
-    if [ -n "${hosts}" ]; then
-        temp="$(mktemp /tmp/temp.XXXXXX)"
-        if [ -z "${temp}" ]; then
-            echo "mktemp utility is missing." >&2
-            exit 1
-        fi
-        for host in ${hosts}; do
-            # Avoid taking over program names or built-ins
-	    # I blame digital ocean and low end talk for this
-            excludes='do let'
-            grep -q ${host} <<< ${excludes} && continue
-            which ${host} &>/dev/null && continue
-            echo alias ${host}=\'ssh ${host}\' >> ${temp}
-        done
-        source ${temp}
-        rm -f ${temp}
-    fi
+    for host in $(grep -Ei '^host ' "${sshConfig}" | grep -v '[*?]' | cut -d ' ' -f 2); do
+        # Avoid taking over anything the shell already knows: programs,
+        # built-ins, keywords, functions and aliases. ('do' and 'let' are
+        # keywords/built-ins: I blame digital ocean and low end talk for this)
+        type "${host}" &>/dev/null && continue
+        alias "${host}=ssh ${host}"
+    done
 fi
 
 # Add ~/bin/ into our PATH if it exists
 myBin="${HOME}/bin"
-if [ -d "${myBin}" ] && [ -z $(echo $PATH | grep "${myBin}") ]; then
-    PATH="${PATH}:${myBin}"
+if [ -d "${myBin}" ]; then
+    case ":${PATH}:" in
+        *":${myBin}:"*) ;;  # already there
+        *) PATH="${PATH}:${myBin}" ;;
+    esac
 fi
 
 # Suggestion from @hubeadmin for copy and paste from the terminal

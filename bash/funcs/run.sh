@@ -10,6 +10,7 @@
 #
 # The above example will fail. 
 #
+# v.23 - Return 0 when a command succeeds without output
 # v.22 - Added catch for cd (and able to add later as needed)
 # v.21 - Only call echo if non-null response
 # v.2  - Added 127 code support
@@ -54,6 +55,9 @@ run() {
     case $ec in
         0)
             [[ -n "$exc" ]] && echo "$exc"
+            # Without this, a command with no output would leave the failed
+            # [[ -n ]] test as our return status.
+            return 0
             ;;
         127)
             echo -e "ERROR: The following application was not found in PATH:\n\n${app}\n\nThis application was called when trying to run the following command:\n\n${com}\n\nExiting." >&2
@@ -62,7 +66,6 @@ run() {
         *)
             echo -e "ERROR: We received an exit code of $ec when running the following command:\n\n${com}\n\nError message given:\n\n${exc}\n\nExiting." >&2
             return $ec
-            >&2
             ;;
     esac
 }

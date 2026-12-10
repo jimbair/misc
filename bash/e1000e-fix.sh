@@ -1,3 +1,4 @@
+#!/bin/bash
 # Fixes e1000e continuously resetting
 # Lock to a kernel version to test new updates
 # 
