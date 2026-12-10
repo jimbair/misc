@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# A python script born out of the style of my eero and edgerouter checkers.
+# Mostly trying to catch the valve monitoring on sale beacuse I'm cheap!
 import argparse
 import os
 import re
