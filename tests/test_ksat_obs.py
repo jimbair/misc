@@ -240,6 +240,13 @@ class TestFetch(KsatTestCase):
         self.fetch(api)
         self.assertEqual(len(api.urls), ksat_obs.MAX_PAGES)
 
+    def test_log_line_keeps_its_wording(self):
+        out = io.StringIO()
+        with patch.object(ksat_obs.urllib.request, "urlopen",
+                          FakeAPI([self.NEWER, self.OLDER])), redirect_stdout(out):
+            ksat_obs.fetch(self.db)
+        self.assertRegex(out.getvalue(), r"^\S+ KSAT: 4 fetched, 4 new, 0 updated\n$")
+
     def test_no_observations_at_all_is_a_failure(self):
         with self.assertRaises(SystemExit) as caught, \
              patch.object(sys, "stderr", io.StringIO()):
@@ -297,8 +304,7 @@ class TestRain(KsatTestCase):
                   + [feature(at("17:51"), raw=metar(at("17:51")))])
         rn = ksat_obs.rain(self.rain_rows())
         self.assertEqual(rn["hours"][at("15:51")], (0.0, "estimate"))
-        self.assertIn("Note: 1 of 6 hourly rain reports missing, 1 recovered",
-                      self.run_summary())
+        self.assertNotIn("reports missing", self.run_summary())
 
     def test_unknown_six_hour_total_recovers_nothing(self):
         for last in (
@@ -352,6 +358,28 @@ class TestSummary(KsatTestCase):
         out = self.run_summary(table=True)
         temp = next(line for line in out.splitlines() if line.startswith("temp_f"))
         self.assertEqual(temp.split()[1:], ["68.0", "68.9", "71.6"])
+
+    def test_rain_messages_keep_their_wording(self):
+        self.load(DEC_8[:-1] + [
+            feature(at("17:51"), raw=metar(at("17:51"), "6////")),  # 15:51 stays unknown
+            feature(at("18:10"), raw=metar(at("18:10"), "P0004"), p1=inches(0.04)),
+        ])
+        by_day, table = self.run_summary(), self.run_summary(table=True)
+        for out in (by_day, table):
+            self.assertIn("\nWarning: 1 of 6 hourly reports missing"
+                          " — rain total may be low\n", out)
+        self.assertIn("\nRain total includes the in-progress hour: +0.04 in (as of ", by_day)
+        self.assertIn("); per-day rows show full hours only\n", by_day)
+        self.assertIn("\n(includes in-progress partial hour +0.04 in, as of ", table)
+        self.assertTrue(table.endswith("\nmin/max use all observations;"
+                                       " averages and rain use routine hourly reports only\n"))
+
+    def test_estimated_rain_is_labeled(self):
+        self.load(DEC_8)
+        self.assertIn("\nRain total includes 0.01 in estimated from 3/6-hour totals\n",
+                      self.run_summary())
+        self.assertIn("\n(includes 0.01 in estimated from 3/6-hour totals)\n",
+                      self.run_summary(table=True))
 
     def test_no_rows_in_range(self):
         self.load(DEC_8)

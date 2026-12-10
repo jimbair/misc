@@ -333,8 +333,7 @@ def fetch(db):
             "(API outage or response-shape change?)", sys.stderr)
         sys.exit(1)
     new, updated = store(db, rows)
-    log(f"{STATION}: {len(rows)} fetched from {pages} page(s), "
-        f"{new} new, {updated} updated")
+    log(f"{STATION}: {len(rows)} fetched, {new} new, {updated} updated")
 
 
 # Also add the in-progress (partial) hour to rain totals. NWS specials report
@@ -347,12 +346,6 @@ def fetch(db):
 # added (that would double-count). Per-day rows stay full-hours-only; the
 # overall total picks this up, labeled. Set False to sum complete hours only.
 INCLUDE_PARTIAL_HOUR = True
-
-# Kinds of observation that count toward highs, lows and peak wind/gust;
-# averages always use the routine reports only. The 5-minute observations
-# catch peaks between hourly reports, but their temperatures are whole
-# degrees C.
-EXTREME_KINDS = (ROUTINE, SPECIAL, FIVE_MIN)
 
 # A 3/6-hour precip total covers the hours before the report carrying it,
 # so rain over a range also reads this far past both of its ends.
@@ -483,17 +476,9 @@ def rain(rows, lo=None, hi=None, include_partial=INCLUDE_PARTIAL_HOUR):
     }
 
 
-def rain_notes(rn):
-    """Lines saying what a rain total holds besides reported hours."""
-    estimated = sum(v for v, how in rn["hours"].values() if how == "estimate")
-    notes = []
-    if estimated >= 0.005:
-        notes.append(f"includes {estimated:.2f} in estimated from 3/6-hour totals")
-    amount, as_of = rn["partial"]
-    if amount:
-        notes.append(f"includes the in-progress hour: +{amount:.2f} in, "
-                     f"as of {local_ts(as_of)}")
-    return notes
+def estimated(rn):
+    """Inches of a rain() total recovered from 3/6-hour totals, to 0.01 in."""
+    return round(sum(v for v, how in rn["hours"].values() if how == "estimate"), 2)
 
 
 def where_clause(lo, hi):
@@ -539,9 +524,9 @@ def stats(vals, nd=1):
 
 def summary(args, db):
     """Banner + either the per-day breakdown (default) or the classic
-    min/avg/max metrics table (--table). A note about missing hourly rain
-    reports is printed only when some are; it is a warning when not all of
-    them could be recovered."""
+    min/avg/max metrics table (--table). The missing-hourly-report warning
+    counts the hours whose rain is unknown: no usable report of their own,
+    and no 3/6-hour total to recover it from."""
     lo, hi = bounds(args)
     w, params = where_clause(shift(lo, -RAIN_MARGIN), shift(hi, RAIN_MARGIN))
     wide = db.execute("SELECT " + ", ".join(SUMMARY_COLS) + " FROM obs" + w
@@ -552,12 +537,9 @@ def summary(args, db):
     rn = rain(wide, lo, hi)
     print(f"{STATION}  {local_ts(rows[0]['ts'])} .. {local_ts(rows[-1]['ts'])}  (local)")
     hows = [how for _, how in rn["hours"].values()]
-    recovered, lost = hows.count("estimate"), hows.count("missing")
-    if recovered or lost:
-        msg = f"{recovered + lost} of {len(hows)} hourly rain reports missing"
-        if recovered:
-            msg += f", {recovered} recovered from 3/6-hour totals"
-        print(f"Warning: {msg} — rain total may be low" if lost else f"Note: {msg}")
+    if "missing" in hows:
+        print(f"Warning: {hows.count('missing')} of {len(hows)} hourly "
+              f"reports missing — rain total may be low")
     print()
     if args.table:
         summary_table(rows, rn)
@@ -568,7 +550,6 @@ def summary(args, db):
 def summary_table(rows, rn):
     """Classic min/avg/max metrics over the range (the pre-by-day view)."""
     routine = [r for r in rows if r["kind"] == ROUTINE]
-    extreme = [r for r in rows if r["kind"] in EXTREME_KINDS]
     metrics = [  # (label, column, show min, show avg, show max, avg decimals)
         ("temp_f", "temp_f", True, True, True, 1),
         ("dewpt_f", "dewpoint_f", True, True, True, 1),
@@ -580,7 +561,7 @@ def summary_table(rows, rn):
     ]
     table = []
     for label, col, show_min, show_avg, show_max, nd in metrics:
-        lo, _, hi = stats([r[col] for r in extreme])     # extremes: EXTREME_KINDS
+        lo, _, hi = stats([r[col] for r in rows])         # extremes: every observation
         _, avg, _ = stats([r[col] for r in routine], nd)  # averages: routine reports only
         table.append([label,
                       lo if show_min else "",
@@ -590,10 +571,13 @@ def summary_table(rows, rn):
     mx, mts = rn["peak"]
     print(f"\nRain: {rn['total']:.2f} in over {rn['wet']} wet hour(s)"
           + (f"; max {mx} in/h at {local_ts(mts)}" if mx else ""))
-    for note in rain_notes(rn):
-        print(f"({note})")
-    print(f"min/max use {'/'.join(EXTREME_KINDS)} observations; "
-          "averages use routine hourly reports only")
+    if estimated(rn):
+        print(f"(includes {estimated(rn):.2f} in estimated from 3/6-hour totals)")
+    partial, as_of = rn["partial"]
+    if partial:
+        print(f"(includes in-progress partial hour +{partial:.2f} in, "
+              f"as of {local_ts(as_of)})")
+    print("min/max use all observations; averages and rain use routine hourly reports only")
 
 
 def by_local_day(rows, rn):
@@ -613,26 +597,25 @@ def by_local_day(rows, rn):
 
     def line(label, rs, rain_in):
         routine = [r for r in rs if r["kind"] == ROUTINE]
-        extreme = [r for r in rs if r["kind"] in EXTREME_KINDS]
-        tmin, _, tmax = stats([r["temp_f"] for r in extreme])
+        tmin, _, tmax = stats([r["temp_f"] for r in rs])
         return [label, len(rs), f"{rain_in:.2f}", tmin, tmax,
                 stats([r["temp_f"] for r in routine])[1],
                 stats([r["dewpoint_f"] for r in routine])[1],
                 stats([r["rh_pct"] for r in routine])[1],
-                stats([r["wind_mph"] for r in extreme])[2],
-                stats([r["gust_mph"] for r in extreme])[2]]
+                stats([r["wind_mph"] for r in rs])[2],
+                stats([r["gust_mph"] for r in rs])[2]]
 
     out = [line(d, rs, day_rain.get(d, 0.0)) for d, rs in days.items()]
     out.append([""] * len(DAY_HDR))                      # blank line before the overall row
     out.append(line("overall", rows, rn["total"]))
     render(DAY_HDR, out)
-    notes = rain_notes(rn)
-    if notes:
-        print()
-        for note in notes:
-            print(f"Rain total {note}")
-        if rn["partial"][0]:
-            print("(per-day rows show complete hours only)")
+    if estimated(rn):
+        print(f"\nRain total includes {estimated(rn):.2f} in estimated "
+              "from 3/6-hour totals")
+    partial, as_of = rn["partial"]
+    if partial:
+        print(f"\nRain total includes the in-progress hour: +{partial:.2f} in "
+              f"(as of {local_ts(as_of)}); per-day rows show full hours only")
     mx, mts = rn["peak"]
     if mx:
         print(f"\nHeaviest {mx} in/h at {local_ts(mts)}")
