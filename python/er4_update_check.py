@@ -35,13 +35,20 @@ def fetch_latest_release():
         sys.exit(2)
 
     try:
-        downloads = data["downloads"]
+        # The list also holds documents (a datasheet, a quick start guide)
+        # with their own dates and versions; a republished one must not
+        # pass for a firmware release.
+        firmware = [
+            d for d in data["downloads"]
+            if (d.get("category") or {}).get("slug") == "firmware"
+        ]
         # API returns the list newest-first; max() by date keeps us safe
         # in case the ordering ever changes.
-        latest = max(downloads, key=lambda d: d.get("date_published") or "")
+        latest = max(firmware, key=lambda d: d.get("date_published") or "")
         version = latest["version"]
         release_date = latest["date_published"]
-    except (KeyError, IndexError, TypeError, ValueError) as e:
+    # AttributeError: an entry or category that is not an object.
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as e:
         sys.stderr.write(
             f"Error: Could not parse latest ER-4 firmware from API response: {e}\n"
         )
