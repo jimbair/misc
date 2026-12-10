@@ -29,6 +29,8 @@ if [ $? -eq 127 ]; then
 fi
 
 get_external_interface() {
+    # a, b, c and remainder only hold the fields we skip.
+    # shellcheck disable=SC2034
     ${IP} route list | while read routename a b c devname remainder ; do
         if [ "${routename}" = "default" ]; then
             echo ${devname}
@@ -45,6 +47,8 @@ get_macaddr() {
         return
     fi
 
+    # remainder only holds the fields we skip.
+    # shellcheck disable=SC2034
     ${IP} link show ${interface} | while read desc macaddr remainder ; do
         if [ "${desc}" = "link/ether" ]; then
             echo "${macaddr}"

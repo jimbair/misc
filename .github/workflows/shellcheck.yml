@@ -1,0 +1,32 @@
+name: ShellCheck
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "bash/**"
+      - ".github/workflows/shellcheck.yml"
+  pull_request:
+    paths:
+      - "bash/**"
+      - ".github/workflows/shellcheck.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install shellcheck
+        run: command -v shellcheck || { sudo apt-get update && sudo apt-get install -y shellcheck; }
+      - name: Run shellcheck
+        # Warnings and errors fail the check; info and style notes don't.
+        # archive/ holds retired scripts and isn't checked.
+        run: |
+          shellcheck --version
+          git ls-files -z bash | xargs -0 shellcheck --severity=warning

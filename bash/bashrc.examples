@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # The following are examples of code to use in your
 # .bashrc or .bash_profile to make life easier.
 
@@ -14,6 +15,8 @@ if [ -s "${sshConfig}" ]; then
         # built-ins, keywords, functions and aliases. ('do' and 'let' are
         # keywords/built-ins: I blame digital ocean and low end talk for this)
         type "${host}" &>/dev/null && continue
+        # Expanded now, not when used: each alias is for its own host.
+        # shellcheck disable=SC2139
         alias "${host}=ssh ${host}"
     done
 fi
