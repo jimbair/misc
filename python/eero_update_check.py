@@ -59,7 +59,15 @@ def read_stored_version():
     except (OSError, UnicodeDecodeError) as e:
         sys.stderr.write(f"Error reading {CONFIG_PATH}: {e}\n")
         sys.exit(2)
-    return stored.get("EERO_VERSION")
+    if "EERO_VERSION" not in stored:
+        # Damaged (e.g. by an interrupted write), not a first run: seeding
+        # it with the latest version would swallow the update it missed.
+        sys.stderr.write(
+            f"Error: {CONFIG_PATH} has no EERO_VERSION; "
+            "run with --update to reset it.\n"
+        )
+        sys.exit(2)
+    return stored["EERO_VERSION"]
 
 
 def write_config(version, release_date):
