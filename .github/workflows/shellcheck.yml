@@ -5,10 +5,14 @@ on:
     branches: [main]
     paths:
       - "bash/**"
+      - "tests/*.bats"
+      - "tests/mocks/**"
       - ".github/workflows/shellcheck.yml"
   pull_request:
     paths:
       - "bash/**"
+      - "tests/*.bats"
+      - "tests/mocks/**"
       - ".github/workflows/shellcheck.yml"
   workflow_dispatch:
 
@@ -34,4 +38,4 @@ jobs:
           shellcheck --version
       - name: Run ShellCheck
         # archive/ holds retired scripts and isn't checked.
-        run: git ls-files -z bash | xargs -0 shellcheck
+        run: git ls-files -z bash 'tests/*.bats' tests/mocks | xargs -0 shellcheck

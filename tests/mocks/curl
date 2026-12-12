@@ -1,0 +1,27 @@
+#!/bin/bash
+# Fake curl for tests/plex-update-check.bats. It answers the two URLs
+# plex-update-check.sh fetches, from files the tests leave in $MOCK_DIR:
+#   identity.*   http://localhost:32400/identity
+#   downloads.*  https://plex.tv/api/downloads/5.json
+# With NAME.exit, the request fails with that exit code, as curl -f does
+# with 22 on an HTTP error. Otherwise curl prints NAME.body, and with
+# neither file the request fails like a refused connection.
+
+# The URL is the last argument
+for url; do :; done
+case "${url-}" in
+  http://localhost:32400/identity) name=identity ;;
+  https://plex.tv/api/downloads/5.json) name=downloads ;;
+  *) echo "fake curl: no answer for ${url-}" >&2; exit 3 ;;
+esac
+
+if [[ -s "${MOCK_DIR}/${name}.exit" ]]; then
+  code=$(<"${MOCK_DIR}/${name}.exit")
+  echo "curl: (${code}) The requested URL returned error" >&2
+  exit "${code}"
+fi
+if [[ ! -e "${MOCK_DIR}/${name}.body" ]]; then
+  echo "curl: (7) Failed to connect to ${url}: Couldn't connect to server" >&2
+  exit 7
+fi
+cat "${MOCK_DIR}/${name}.body"
