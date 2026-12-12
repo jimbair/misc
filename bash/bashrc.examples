@@ -10,7 +10,11 @@
 # Gracefully does nothing if no file or results found.
 sshConfig="${HOME}/.ssh/config"
 if [ -s "${sshConfig}" ]; then
-    for host in $(grep -Ei '^host ' "${sshConfig}" | grep -v '[*?]' | cut -d ' ' -f 2); do
+    # Read from process substitution, not a pipe, so the aliases land in
+    # this shell rather than a subshell.
+    while read -r host _; do
+        # cut gives an empty name for a Host line with two spaces in a row.
+        [ -n "${host}" ] || continue
         # Avoid taking over anything the shell already knows: programs,
         # built-ins, keywords, functions and aliases. ('do' and 'let' are
         # keywords/built-ins: I blame digital ocean and low end talk for this)
@@ -18,7 +22,7 @@ if [ -s "${sshConfig}" ]; then
         # Expanded now, not when used: each alias is for its own host.
         # shellcheck disable=SC2139
         alias "${host}=ssh ${host}"
-    done
+    done < <(grep -Ei '^host ' "${sshConfig}" | grep -v '[*?]' | cut -d ' ' -f 2)
 fi
 
 # Add ~/bin/ into our PATH if it exists

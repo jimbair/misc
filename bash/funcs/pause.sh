@@ -31,7 +31,8 @@ pause() {
 	num=$1
 	
 	# Ensure we got a number
-	numcheck=$(echo $num | sed '/[^0-9]/d')
+	numcheck=''
+	[[ "$num" =~ ^[0-9]+$ ]] && numcheck=$num
 	if [ -z "$numcheck" ]; then
 		echo 'ERROR: Our numerical variable *MUST* be an integer (e.g. 1, 7, 15, etc.)' >&2
 		echo 'Exiting.' >&2
@@ -48,7 +49,7 @@ pause() {
 			else
 				echo .
 			fi
-			numcheck=$(($numcheck - 1))
+			numcheck=$((numcheck - 1))
 		done
 	fi
 }

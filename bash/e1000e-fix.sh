@@ -15,4 +15,4 @@ gateway_dev=$(ip r | grep ^default | cut -d ' ' -f 5)
 # https://serverfault.com/questions/616485/e1000e-reset-adapter-unexpectedly-detected-hardware-unit-hang
 [[ "$UID" == 0 ]] || exit 1
 [[ -n "${gateway_dev}" ]] || exit 2
-ethtool -K ${gateway_dev} gso off gro off tso off
+ethtool -K "${gateway_dev}" gso off gro off tso off
