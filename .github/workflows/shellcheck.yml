@@ -20,13 +20,18 @@ jobs:
     name: ShellCheck
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      SHELLCHECK_VERSION: v0.12.0
     steps:
       - uses: actions/checkout@v7
-      - name: Install shellcheck
-        run: command -v shellcheck || { sudo apt-get update && sudo apt-get install -y shellcheck; }
-      - name: Run shellcheck
-        # Warnings and errors fail the check; info and style notes don't.
-        # archive/ holds retired scripts and isn't checked.
+        with:
+          persist-credentials: false
+      - name: Install ShellCheck
         run: |
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" |
+            tar -xJf - -C "${RUNNER_TEMP}"
+          sudo install "${RUNNER_TEMP}/shellcheck-${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck
           shellcheck --version
-          git ls-files -z bash | xargs -0 shellcheck --severity=warning
+      - name: Run ShellCheck
+        # archive/ holds retired scripts and isn't checked.
+        run: git ls-files -z bash | xargs -0 shellcheck
